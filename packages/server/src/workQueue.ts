@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { getDb, type PrRow, type WorkItemRow } from "./db.js";
+import { launchDetached } from "./detachedLaunch.js";
 import { DURABLE_WAIT_TIMEOUT_MS } from "./timing.js";
 import type { ReviewInstructionConfig } from "./providers/types.js";
 
@@ -109,6 +109,15 @@ export function findLatestWorkItem(
     .get(kind, targetId) as WorkItemRow | undefined;
 }
 
+function disappearedWorkerError(work: WorkItemRow): string {
+  return (
+    "Reviewer worker repeatedly disappeared before completion: " +
+    `${work.attempt_count} attempts each stopped heartbeating without reporting a result ` +
+    `(last worker pid ${work.worker_pid ?? "unknown"}, last heartbeat ${work.heartbeat_at ?? "none"}). ` +
+    "Something outside Reviewer ended the worker process; start a new review once it is fixed."
+  );
+}
+
 export function reconcileInterruptedWorkItems(): number {
   const db = getDb();
   const staleBefore = new Date(Date.now() - STALE_AFTER_MS).toISOString();
@@ -135,11 +144,10 @@ export function reconcileInterruptedWorkItems(): number {
       changed += getDb()
         .prepare(
           `UPDATE work_items
-           SET status = 'error', finished_at = ?,
-               error = 'Reviewer worker repeatedly disappeared before completion.'
+           SET status = 'error', finished_at = ?, error = ?
            WHERE id = ? AND status = 'running' AND worker_token = ?`,
         )
-        .run(now(), work.id, work.worker_token).changes;
+        .run(now(), disappearedWorkerError(work), work.id, work.worker_token).changes;
     }
   }
   return changed;
@@ -361,15 +369,9 @@ export function launchQueueSupervisor(): void {
   } catch {
     return;
   }
-  const child = spawn(launch.command, launch.args, {
-    detached: process.platform !== "win32",
-    stdio: "ignore",
-  });
-  child.once("error", () => {
-    // The operation's directly launched worker remains authoritative. A later
-    // operation or status read will start another recovery supervisor.
-  });
-  child.unref();
+  // A failed launch is not fatal: the operation's directly launched worker
+  // remains authoritative, and a later recovery starts another supervisor.
+  launchDetached(launch.command, launch.args);
 }
 
 function acquireSupervisorLease(token: string): boolean {
@@ -418,8 +420,24 @@ export async function superviseWorkQueue(pollIntervalMs = 1_000): Promise<void> 
 }
 
 export function ensureWorkItemRunning(workId: string): WorkItemRow {
-  reconcileInterruptedWorkItems();
-  return ensureWorkItemRunningWithoutReconcile(workId);
+  const recovered = reconcileInterruptedWorkItems();
+  const work = ensureWorkItemRunningWithoutReconcile(workId);
+  // A disappeared worker usually took the supervisor with it. Restart one so
+  // recovery does not wait for the next client call; a duplicate exits at once
+  // because the supervisor lease is held.
+  if (recovered > 0) launchQueueSupervisor();
+  return work;
+}
+
+/** Records why a launch did not produce a worker, unless one already claimed the work. */
+export function recordWorkerStartupFailure(workId: string, message: string): void {
+  try {
+    getDb()
+      .prepare("UPDATE work_items SET error = ? WHERE id = ? AND status = 'queued'")
+      .run(message, workId);
+  } catch {
+    // Diagnostic only: the launch-attempt limit still fails the work visibly.
+  }
 }
 
 function ensureWorkItemRunningWithoutReconcile(workId: string): WorkItemRow {
@@ -457,26 +475,9 @@ function ensureWorkItemRunningWithoutReconcile(workId: string): WorkItemRow {
         .run(error instanceof Error ? error.message : String(error), now(), workId);
       return getWorkItem(workId)!;
     }
-    const child = spawn(launch.command, launch.args, {
-      detached: process.platform !== "win32",
-      stdio: "ignore",
+    launchDetached(launch.command, launch.args, (message) => {
+      recordWorkerStartupFailure(workId, `Reviewer worker ${message}`);
     });
-    child.once("error", (error) => {
-      getDb()
-        .prepare("UPDATE work_items SET error = ? WHERE id = ? AND status = 'queued'")
-        .run(`Reviewer worker launch failed: ${error.message}`, workId);
-    });
-    child.once("exit", (code, signal) => {
-      const current = getWorkItem(workId);
-      if (current?.status !== "queued") return;
-      getDb()
-        .prepare("UPDATE work_items SET error = ? WHERE id = ? AND status = 'queued'")
-        .run(
-          `Reviewer worker exited before claiming work (code ${code ?? "none"}, signal ${signal ?? "none"}).`,
-          workId,
-        );
-    });
-    child.unref();
     work = getWorkItem(workId)!;
   }
   return work;

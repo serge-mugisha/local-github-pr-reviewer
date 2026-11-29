@@ -26,10 +26,8 @@ import {
 
 const mocks = vi.hoisted(() => ({
   db: undefined as unknown as Database.Database,
-  unref: vi.fn(),
-  once: vi.fn(),
   spawn: vi.fn(),
-  listeners: new Map<string, (...args: unknown[]) => void>(),
+  launchFailures: new Map<string, (message: string) => void>(),
 }));
 
 vi.mock("./db.js", async (importOriginal) => {
@@ -37,10 +35,11 @@ vi.mock("./db.js", async (importOriginal) => {
   return { ...actual, getDb: () => mocks.db };
 });
 
-vi.mock("node:child_process", () => ({
-  spawn: (...args: unknown[]) => {
-    mocks.spawn(...args);
-    return { unref: mocks.unref, once: mocks.once };
+vi.mock("./detachedLaunch.js", () => ({
+  launchDetached: (command: string, args: string[], onFailure?: (message: string) => void) => {
+    const workId = args.at(-1);
+    if (workId && onFailure) mocks.launchFailures.set(workId, onFailure);
+    mocks.spawn(command, args);
   },
 }));
 
@@ -48,12 +47,7 @@ beforeEach(() => {
   mocks.db = new Database(":memory:");
   migrateDatabase(mocks.db);
   mocks.spawn.mockReset();
-  mocks.unref.mockReset();
-  mocks.once.mockReset();
-  mocks.listeners.clear();
-  mocks.once.mockImplementation((event: string, listener: (...args: unknown[]) => void) => {
-    mocks.listeners.set(event, listener);
-  });
+  mocks.launchFailures.clear();
 });
 
 afterEach(() => {
@@ -113,9 +107,9 @@ describe("durable Reviewer work queue", () => {
     expect(mocks.spawn).toHaveBeenCalledWith(
       process.execPath,
       expect.arrayContaining([first.workId]),
-      expect.objectContaining({ detached: true, stdio: "ignore" }),
     );
-    expect(mocks.unref).toHaveBeenCalledTimes(2);
+    // The worker plus one recovery supervisor, both launched detached.
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
     expect(getWorkItem(first.workId)).toMatchObject({
       status: "queued",
       attempt_count: 0,
@@ -397,6 +391,46 @@ describe("durable Reviewer work queue", () => {
     );
   });
 
+  it("restarts the queue supervisor when a client read recovers a disappeared worker", () => {
+    const queued = enqueueWork({ kind: "review", prId: 12 });
+    claimWorkItem(queued.workId);
+    mocks.db
+      .prepare("UPDATE work_items SET heartbeat_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", queued.workId);
+    mocks.spawn.mockReset();
+
+    ensureWorkItemRunning(queued.workId);
+
+    expect(workerSpawnCount(queued.workId)).toBe(1);
+    const supervisorLaunches = mocks.spawn.mock.calls.filter((call) =>
+      (call[1] as string[]).some((arg) => /supervisor\.(js|ts)$/.test(arg)),
+    );
+    expect(supervisorLaunches).toHaveLength(1);
+  });
+
+  it("names the lost attempts when the worker disappears on every attempt", () => {
+    vi.useFakeTimers();
+    try {
+      const queued = enqueueWork({ kind: "review", prId: 13 });
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        vi.advanceTimersByTime(5_001);
+        ensureWorkItemRunning(queued.workId);
+        claimWorkItem(queued.workId);
+        mocks.db
+          .prepare("UPDATE work_items SET worker_pid = 4242, heartbeat_at = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", queued.workId);
+        reconcileInterruptedWorkItems();
+      }
+      const failed = getWorkItem(queued.workId)!;
+      expect(failed.status).toBe("error");
+      expect(failed.error).toContain("Reviewer worker repeatedly disappeared before completion");
+      expect(failed.error).toContain("3 attempts");
+      expect(failed.error).toContain("last worker pid 4242");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recovers a stale worker through the independent queue supervisor", async () => {
     const queued = enqueueWork({ kind: "review", prId: 10 });
     claimWorkItem(queued.workId);
@@ -440,8 +474,10 @@ describe("durable Reviewer work queue", () => {
     try {
       const queued = enqueueWork({ kind: "review", prId: 99 });
       for (let attempt = 1; attempt <= 3; attempt++) {
-        mocks.listeners.get("exit")?.(1, null);
-        expect(getWorkItem(queued.workId)?.error).toContain("exited before claiming");
+        mocks.launchFailures.get(queued.workId)?.("launch failed: code 1, signal none");
+        expect(getWorkItem(queued.workId)?.error).toBe(
+          "Reviewer worker launch failed: code 1, signal none",
+        );
         vi.advanceTimersByTime(5_001);
         if (attempt < 3) {
           ensureWorkItemRunning(queued.workId);
