@@ -7,7 +7,7 @@ import type {
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
-import { spawnCli, commandExists, formatCliFailure } from "./spawn.js";
+import { spawnCli, commandExists, formatCliFailure, CliTimeoutError } from "./spawn.js";
 import { loadConfig } from "../config.js";
 
 /**
@@ -28,6 +28,25 @@ const AUTH_HELP =
   "Antigravity authentication failed. Open Antigravity or run `agy` locally, " +
   "complete login, then re-run the review.";
 
+const DEFAULT_PRINT_TIMEOUT = "15m";
+const DEFAULT_PRINT_TIMEOUT_MS = 15 * 60 * 1000;
+// agy enforces its own --print-timeout; this backstop only stops a CLI that
+// ignores it, so it leaves agy time to report its own timeout first.
+const PRINT_TIMEOUT_GRACE_MS = 60 * 1000;
+const DURATION_UNITS_MS: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 };
+
+/** Parses a Go-style duration such as "15m", "45s" or "1h30m"; undefined if malformed. */
+export function parsePrintTimeoutMs(value: string): number | undefined {
+  const parts = [...value.trim().matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h)/g)];
+  if (parts.length === 0 || parts.map((part) => part[0]).join("") !== value.trim())
+    return undefined;
+  const total = parts.reduce(
+    (sum, [, amount, unit]) => sum + Number(amount) * DURATION_UNITS_MS[unit!]!,
+    0,
+  );
+  return total > 0 ? total : undefined;
+}
+
 async function runAntigravity(
   prompt: string,
   cwd: string,
@@ -36,18 +55,24 @@ async function runAntigravity(
 ): Promise<AntigravityRun> {
   onProgress?.({ type: "log", data: `[antigravity] running in ${cwd}\n` });
   const cfg = loadConfig().antigravity;
-  const args = ["--dangerously-skip-permissions", "--print-timeout", cfg?.printTimeout ?? "15m"];
+  const printTimeout = cfg?.printTimeout ?? DEFAULT_PRINT_TIMEOUT;
+  const args = ["--dangerously-skip-permissions", "--print-timeout", printTimeout];
   if (cfg?.sandbox ?? false) args.push("--sandbox");
   if (cfg?.model) args.push("--model", cfg.model);
   args.push("--print", prompt);
-  const res = await spawnCli({
-    cmd: "agy",
-    args,
-    cwd,
-    onProgress,
-    signal,
-    timeoutMs: 15 * 60 * 1000,
-  });
+  const timeoutMs =
+    (parsePrintTimeoutMs(printTimeout) ?? DEFAULT_PRINT_TIMEOUT_MS) + PRINT_TIMEOUT_GRACE_MS;
+  let res;
+  try {
+    res = await spawnCli({ cmd: "agy", args, cwd, onProgress, signal, timeoutMs });
+  } catch (error) {
+    if (!(error instanceof CliTimeoutError)) throw error;
+    throw new Error(
+      `agy did not finish within ${Math.round(timeoutMs / 1000)}s (--print-timeout ${printTimeout} ` +
+        "plus a grace period) and was stopped. It ignored its own print timeout, so it is likely " +
+        "hung; run `agy --print` by hand in this checkout to see where it stops.",
+    );
+  }
   if (res.exitCode !== 0) {
     const failure = formatCliFailure("agy", res);
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);

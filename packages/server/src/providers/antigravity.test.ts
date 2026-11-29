@@ -17,7 +17,8 @@ vi.mock("../config.js", () => ({
   loadConfig: mocks.loadConfig,
 }));
 
-import { antigravityProvider } from "./antigravity.js";
+import { antigravityProvider, parsePrintTimeoutMs } from "./antigravity.js";
+import { CliTimeoutError } from "./spawn.js";
 
 function reviewContext(): ReviewContext {
   return {
@@ -79,7 +80,7 @@ describe("antigravityProvider", () => {
     const call = mocks.spawnCli.mock.calls[0]![0];
     expect(call.cmd).toBe("agy");
     expect(call.cwd).toBe("/repo");
-    expect(call.timeoutMs).toBe(15 * 60 * 1000);
+    expect(call.timeoutMs).toBe(16 * 60 * 1000);
     expect(call.args).toEqual([
       "--dangerously-skip-permissions",
       "--print-timeout",
@@ -116,6 +117,7 @@ describe("antigravityProvider", () => {
       skills: "",
     });
 
+    expect(mocks.spawnCli.mock.calls[0]![0].timeoutMs).toBe(105_000);
     expect(mocks.spawnCli.mock.calls[0]![0].args).toEqual([
       "--dangerously-skip-permissions",
       "--print-timeout",
@@ -140,6 +142,32 @@ describe("antigravityProvider", () => {
     await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
       `agy exited 1\n\n${cliError}\n\nAntigravity authentication failed.`,
     );
+  });
+
+  it("fails clearly when agy exits 0 without any output", async () => {
+    mocks.spawnCli.mockResolvedValue({ exitCode: 0, stderr: "", stdout: "", combinedOutput: "" });
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy produced no assistant output. The CLI wrote nothing to stdout or stderr.",
+    );
+    expect(mocks.spawnCli).toHaveBeenCalledTimes(1);
+  });
+
+  it("names a hung agy instead of reporting a bare timeout", async () => {
+    mocks.spawnCli.mockRejectedValue(new CliTimeoutError("agy timed out after 960000ms"));
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy did not finish within 960s (--print-timeout 15m plus a grace period) and was stopped.",
+    );
+    expect(mocks.spawnCli).toHaveBeenCalledTimes(1);
+  });
+
+  it("parses Go-style print timeouts", () => {
+    expect(parsePrintTimeoutMs("15m")).toBe(900_000);
+    expect(parsePrintTimeoutMs("1h30m")).toBe(5_400_000);
+    expect(parsePrintTimeoutMs("45s")).toBe(45_000);
+    expect(parsePrintTimeoutMs("soon")).toBeUndefined();
+    expect(parsePrintTimeoutMs("15")).toBeUndefined();
   });
 
   it("rejects unstructured review output instead of returning a clean review", async () => {
