@@ -57,6 +57,26 @@ async function makeLegacyClient(env, onProgress) {
   return client;
 }
 
+/** Every process whose parent chain reaches `root`, read the way an agent host reads it. */
+function descendantsOf(root) {
+  const table = run("ps", ["-A", "-o", "pid=,ppid="]);
+  const children = new Map();
+  for (const line of table.split("\n")) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    if (!pid) continue;
+    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+  }
+  const found = [];
+  const pending = [root];
+  for (let parent = pending.pop(); parent !== undefined; parent = pending.pop()) {
+    for (const child of children.get(parent) ?? []) {
+      found.push(child);
+      pending.push(child);
+    }
+  }
+  return found;
+}
+
 async function waitForTask(client, taskId) {
   let task;
   for (let attempt = 0; attempt < 120; attempt++) {
@@ -329,6 +349,58 @@ setTimeout(() => process.stdout.write(JSON.stringify({result:JSON.stringify({sum
     throw new Error(`Recovered review publication was not exact: ${JSON.stringify(reviews)}`);
   }
   process.stdout.write(`MCP task recovered a killed worker: ${crashed.task.taskId}\n`);
+
+  if (process.platform !== "win32") {
+    // T3 Code SIGKILLs every process it saw descend from an agent CLI when it
+    // closes an idle session. Model that against the MCP server mid-review.
+    const reapedTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(process.cwd(), "packages/mcp/dist/index.js")],
+      env,
+      stderr: "ignore",
+    });
+    const reapedClient = new Client(
+      { name: "reviewer-reaped-host-test", version: "1.0.0" },
+      { capabilities: {} },
+    );
+    await reapedClient.connect(reapedTransport);
+    const reapedStart = await reapedClient.request(
+      {
+        method: "tools/call",
+        params: { name: "trigger_review", arguments: { prId: 1, forceNew: true } },
+      },
+      CallToolResultSchema,
+    );
+    const reapedId = reapedStart.structuredContent?.operationId;
+    if (!reapedId) throw new Error(`No operation for reap test: ${JSON.stringify(reapedStart)}`);
+    let reapedWork;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      reapedWork = api.getWorkItem(reapedId);
+      if (reapedWork?.status === "running" && reapedWork.worker_pid) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (!reapedWork?.worker_pid) throw new Error("Detached worker never claimed the reap test.");
+    const mcpPid = reapedTransport.pid;
+    for (const pid of [...descendantsOf(mcpPid), mcpPid]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+    // No client polls from here on: the worker alone must finish the review.
+    for (let attempt = 0; attempt < 200; attempt++) {
+      reapedWork = api.getWorkItem(reapedId);
+      if (["done", "error", "cancelled"].includes(reapedWork?.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (reapedWork?.status !== "done" || reapedWork.attempt_count !== 1) {
+      throw new Error(
+        `Review did not survive its MCP server being reaped: ${JSON.stringify(reapedWork)}`,
+      );
+    }
+    process.stdout.write(`MCP review survived its process tree being reaped: ${reapedId}\n`);
+  }
 } finally {
   await new Promise((resolve) => setTimeout(resolve, 500));
   await rm(root, { recursive: true, force: true });

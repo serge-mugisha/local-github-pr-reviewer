@@ -7,6 +7,7 @@ import {
   claimWorkItem,
   completeWorkItem,
   failWorkItem,
+  recordWorkerStartupFailure,
   setWorkPhase,
   startWorkHeartbeat,
   type WorkPayload,
@@ -92,4 +93,12 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+main().catch((error) => {
+  // The launcher has already exited, so nothing else can observe this failure.
+  const workId = process.argv[2];
+  const message = error instanceof Error ? error.message : String(error);
+  if (workId) {
+    recordWorkerStartupFailure(workId, `Reviewer worker failed before claiming work: ${message}`);
+  }
+  process.exitCode = 1;
+});
