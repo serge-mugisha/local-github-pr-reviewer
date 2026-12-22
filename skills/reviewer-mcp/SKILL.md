@@ -39,6 +39,46 @@ this workflow.
 Reviewer validates provider output and retries malformed output once. A completed zero-finding
 review is validated; do not inspect raw provider logs or the database to second-guess it.
 
+## Provider order and quota
+
+Use the providers in this order: **Gemini (`antigravity`) first, then Codex (`codex`), and Claude
+(`claude`) last.** Move to the next one only when the current one is out of quota. Reviewer has no
+automatic fallback: a quota failure ends the operation, and you switch and retry.
+
+A failed operation has `status: failed` and the CLI's own output in `error`. It is a quota failure
+only when that text says so:
+
+| Provider      | Quota text in `error`                                                              |
+| ------------- | ---------------------------------------------------------------------------------- |
+| `antigravity` | `RESOURCE_EXHAUSTED (code 429): Individual quota reached. ... Resets in 70h45m6s.` |
+| `codex`       | `You've hit your usage limit. ... try again at <time>`                             |
+| `claude`      | `You've hit your weekly limit · resets <time>` (or another named limit)            |
+
+Judge by the quota text, even if Reviewer adds an "authentication failed" hint below it. Everything
+else is not a quota failure, so fix the cause instead of switching: sign-in errors without quota
+text, timeouts, a moved PR head, `git fetch` errors, invalid review JSON. If `claude` fails with only
+`claude reported an error`, the cause is unknown; report it as such.
+
+To switch, override the provider on that one PR and trigger again:
+
+```text
+set_pr_reviewer_provider { "prId": <prId>, "providerId": "codex" }    # then "claude"
+trigger_review           { "prId": <prId>, "expectedHeadSha": "<head>" }
+```
+
+- Check that the new operation's `provider` is the one you set. `forceNew` is not needed.
+- Replies and revalidations use the same setting. If one of those fails on quota, switch the PR the
+  same way and repeat the original call.
+- Do not use `set_repo_reviewer_provider` or `set_ai_provider` for this. They move every PR off
+  Gemini, and the change outlives the quota problem.
+- When the review and its threads are finished, clear the override with `"providerId": null`, so the
+  next review of the PR starts with Gemini again.
+- In your report, name the provider that did the review and any that were out of quota.
+
+If all three are out of quota, stop and report it: the PR has not been reviewed, and when each
+provider resets. Clear the override. Never skip the review silently, call the gate clean, or write
+your own review and present it as Reviewer's.
+
 ## Recovery
 
 Operations are persisted before their handles are returned, and detached workers continue across
