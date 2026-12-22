@@ -69,8 +69,9 @@ trigger_review           { "prId": <prId>, "expectedHeadSha": "<head>" }
 - Check that the new operation's `provider` is the one you set. `forceNew` is not needed.
 - Replies and revalidations use the same setting. If one of those fails on quota, switch the PR the
   same way and repeat the original call.
-- Do not use `set_repo_reviewer_provider` or `set_ai_provider` for this. They move every PR off
-  Gemini, and the change outlives the quota problem.
+- Do not use `set_repo_reviewer_provider` or `set_ai_provider` for this. The first moves every PR in
+  the repository off Gemini until someone changes it back; the second changes the global default, which
+  a repository's own setting overrides.
 - When the review and its threads are finished, clear the override with `"providerId": null`, so the
   next review of the PR starts with Gemini again.
 - In your report, name the provider that did the review and any that were out of quota.
