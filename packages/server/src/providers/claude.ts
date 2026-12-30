@@ -8,6 +8,7 @@ import type {
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
 import { spawnCli, commandExists, formatCliFailure } from "./spawn.js";
+import { loadConfig } from "../config.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readdir, rm } from "node:fs/promises";
@@ -16,6 +17,31 @@ import { readdir, rm } from "node:fs/promises";
  * Runs `claude -p` inside the local working copy. The model brings its own
  * Read/Grep/Bash tools — we just hand it a prompt and a cwd.
  */
+
+const DEFAULT_MODEL = "opus";
+const DEFAULT_EFFORT = "medium";
+
+/**
+ * Keep the user's personal agent setup out of review runs. MCP servers, skills
+ * and global instruction files add tens of thousands of tokens to every run and
+ * a review only needs to read files and run shell commands. The reviewed
+ * repository's own CLAUDE.md / AGENTS.md files still load, and so do the user's
+ * permission rules.
+ */
+function leanLaunchArgs(): string[] {
+  const settings = {
+    claudeMdExcludes: [join(homedir(), ".claude", "CLAUDE.md"), join(homedir(), ".agents", "**")],
+    permissions: { deny: ["Bash(git push)", "Bash(git push *)"] },
+  };
+  return [
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--tools",
+    "Bash,Read",
+    "--settings",
+    JSON.stringify(settings),
+  ];
+}
 
 interface ClaudeJsonResult {
   result?: string;
@@ -36,12 +62,34 @@ async function runClaude(
   signal?: AbortSignal,
 ): Promise<ClaudeRun> {
   onProgress?.({ type: "log", data: `[claude] running in ${cwd}\n` });
-  const args = ["-p", "--output-format", "json", "--permission-mode", "bypassPermissions"];
+  const cfg = loadConfig().claude;
+  const effort = cfg?.effort ?? DEFAULT_EFFORT;
+  const args = [
+    "-p",
+    "--output-format",
+    "json",
+    "--permission-mode",
+    "bypassPermissions",
+    "--model",
+    cfg?.model ?? DEFAULT_MODEL,
+    "--effort",
+    effort,
+    ...leanLaunchArgs(),
+  ];
   const res = await spawnCli({
     cmd: "claude",
     args,
     cwd,
     stdin: prompt,
+    env: {
+      // An agent session that started the reviewer may export its own effort.
+      CLAUDE_CODE_EFFORT_LEVEL: effort,
+      // Personal notes from past sessions are not part of a review.
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+      // Runs finish within minutes and never share a cache, so the default
+      // one-hour cache only makes each write more expensive.
+      CLAUDE_CODE_PROMPT_CACHE_TTL: "5m",
+    },
     onProgress,
     signal,
     timeoutMs: 15 * 60 * 1000,

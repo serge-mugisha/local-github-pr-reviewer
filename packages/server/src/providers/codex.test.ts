@@ -110,4 +110,13 @@ describe("codexProvider invocation", () => {
       expect.arrayContaining(["-c", "features.remote_models=false"]),
     );
   });
+
+  it("passes the configured reasoning effort", async () => {
+    mocks.loadConfig.mockReturnValue({ codex: { effort: "medium" } });
+    mocks.spawnCli.mockResolvedValue({ exitCode: 1, stderr: "x", stdout: "", combinedOutput: "x" });
+
+    await expect(codexProvider.review(reviewContext())).rejects.toThrow();
+    const { args } = mocks.spawnCli.mock.calls[0]![0] as { args: string[] };
+    expect(args[args.indexOf("--effort") + 1]).toBe("medium");
+  });
 });

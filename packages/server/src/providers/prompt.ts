@@ -9,6 +9,11 @@ be treated as PR-head state. USE YOUR TOOLS: read changed files in full, grep fo
 callers, look at tests, run quick commands. Investigate before commenting.
 `.trim();
 
+const READ_ONLY = `
+This is a read-only task. Do not modify, commit or push code, do not post or
+deploy anything, and do not change any database or external service.
+`.trim();
+
 const BASE_SUPPRESSIONS = [
   "- Style, formatting, naming preferences, import order, whitespace.",
   '- "Could be more elegant", "consider extracting", "this might be cleaner as".',
@@ -92,6 +97,7 @@ export function buildReviewInstructions(cfg: ReviewInstructionConfig): string {
   const strictness = getStrictness(cfg.strictness);
   const parts = [
     PREAMBLE,
+    READ_ONLY,
     "",
     `CRITICAL: ${strictness.framing}`,
     "",
@@ -186,6 +192,7 @@ export function buildReplyPrompt(ctx: ReplyContext): string {
     "You are continuing a code-review conversation on a pull request.",
     "The current working directory is a detached worktree checked out at the PR head SHA.",
     "Filesystem reads and grep commands should be treated as PR-head state. Investigate before answering.",
+    READ_ONLY,
     "Reply in markdown. Be concise. No JSON wrapping required.",
     "",
     `# Repository`,
@@ -231,6 +238,7 @@ export function buildRevalidatePrompt(ctx: RevalidateContext): string {
     "",
     "Determine whether the concern raised in this thread has been addressed in the current code.",
     "Use your tools to look at the actual file(s) and surrounding code. Don't just trust the conversation.",
+    READ_ONLY,
     "",
     `# Repository`,
     `${ctx.repoSlug} @ ${ctx.headSha} (base ${ctx.baseSha})`,

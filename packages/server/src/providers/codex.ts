@@ -84,6 +84,7 @@ async function runCodex(
   ];
   args.push("-s", cfg?.sandbox ?? "read-only");
   if (cfg?.model) args.push("-m", cfg.model);
+  if (cfg?.effort) args.push("--effort", cfg.effort);
   const res = await spawnCli({
     cmd: "codex",
     args,

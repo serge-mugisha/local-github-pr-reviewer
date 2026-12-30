@@ -14,6 +14,16 @@ const ProviderSchema = z.preprocess(
   z.enum(["claude", "antigravity", "codex"]).default("claude"),
 );
 
+// Claude authenticates via the local `claude` CLI login. Model and effort are
+// always passed explicitly so a review never changes cost or depth because the
+// user's personal CLI defaults changed.
+const ClaudeSchema = z
+  .object({
+    model: z.string().min(1).optional(),
+    effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+  })
+  .optional();
+
 // Antigravity authenticates via the local `agy` CLI/app state. `sandbox` is
 // opt-in because the CLI's terminal restrictions can prevent repo inspection.
 const AntigravitySchema = z
@@ -30,6 +40,7 @@ const CodexSchema = z
   .object({
     model: z.string().min(1).optional(),
     sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
+    effort: z.string().min(1).optional(),
   })
   .optional();
 
@@ -38,6 +49,7 @@ const ConfigSchema = z.object({
   port: z.number().int().positive().default(47823),
   host: z.string().default("127.0.0.1"),
   repos: z.array(RepoSchema).default([]),
+  claude: ClaudeSchema,
   antigravity: AntigravitySchema,
   codex: CodexSchema,
 });

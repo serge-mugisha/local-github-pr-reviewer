@@ -77,6 +77,25 @@ PR, the **Reviewer** menu can override that provider for just that PR. Provider
 selection resolves in this order: PR override, repository default, then global
 default. Replies and revalidation use the same resolved provider as new reviews.
 
+### Claude
+
+Claude authenticates through the local `claude` CLI. Model and effort are always
+passed explicitly (defaults: `opus`, `medium`) instead of following your personal
+CLI defaults:
+
+```json
+{
+  "provider": "claude",
+  "claude": { "model": "opus", "effort": "medium" }
+}
+```
+
+Review runs start without your MCP servers, skills, auto memory and global
+instruction files (`~/.claude/CLAUDE.md`, `~/.agents/`), which a review does not
+use but pays for on every run. The reviewed repository's own `CLAUDE.md` and
+`AGENTS.md` still apply. Put review rules in the Reviewer presets, not in your
+global instructions.
+
 ### Antigravity
 
 Antigravity authenticates on its own through the local app/CLI state. Install
@@ -95,13 +114,13 @@ and authenticate `agy`, then choose the provider in `config.json`:
 ### Codex
 
 Codex authenticates on its own — run `codex login` (or set `OPENAI_API_KEY`).
-It runs in a read-only sandbox by default; override the model or sandbox in
-`config.json` if needed:
+It runs in a read-only sandbox by default; override the model, sandbox or
+reasoning effort in `config.json` if needed:
 
 ```json
 {
   "provider": "codex",
-  "codex": { "model": "gpt-5-codex", "sandbox": "read-only" }
+  "codex": { "model": "gpt-5-codex", "sandbox": "read-only", "effort": "medium" }
 }
 ```
 
