@@ -340,7 +340,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "trigger_review",
         description:
-          "Snapshots and queues one exact-head local AI review. Ordinary clients receive a durable operation immediately; call wait_operation with its operationId. Task-capable clients receive an MCP Task.",
+          "Snapshots and queues one exact-head local AI review, which also re-checks the open threads from earlier heads. Ordinary clients receive a durable operation immediately; call wait_operation with its operationId. Task-capable clients receive an MCP Task.",
         execution: { taskSupport: "optional" },
         outputSchema: OPERATION_OUTPUT_SCHEMA,
         inputSchema: {
@@ -422,7 +422,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "revalidate_thread",
         description:
-          "Queues a durable exact-head AI revalidation and immediately returns its operation.",
+          "Queues a durable exact-head AI revalidation of one thread and immediately returns its operation. Not needed after pushing fixes: trigger_review on the new head re-checks every open thread in the same run.",
         execution: { taskSupport: "optional" },
         outputSchema: OPERATION_OUTPUT_SCHEMA,
         inputSchema: {

@@ -28,8 +28,8 @@ during iteration, and they can't see beyond the diff. This tool:
 - Persists conversations per PR until merge; cleans up automatically.
 - Lets you teach it per-repo rules ("focus on auth", "ignore dependabot")
   via a free-form markdown skills file.
-- Has a revalidate-per-thread button: after you push a fix, ask the
-  reviewer to check whether the concern is now addressed.
+- Re-checks earlier open threads whenever it reviews a new head, in the same
+  run. A revalidate button checks a single thread on demand.
 
 ## Requirements
 

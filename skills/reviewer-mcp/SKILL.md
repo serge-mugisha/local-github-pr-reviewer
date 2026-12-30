@@ -27,12 +27,15 @@ this workflow.
    - An ordinary host receives a durable operation immediately.
 4. For an ordinary operation, call `wait_operation` with its `operationId`. If `terminal` is false,
    repeat the same bounded wait. Do not sleep, create timers, or call `trigger_review` again.
-5. On completion, evaluate every open non-stale thread:
-   - Patch and call `revalidate_thread` when AI rechecking adds value.
-   - Patch and mark resolved when independently verified.
+5. On completion, evaluate every open non-stale thread before changing anything:
+   - Patch valid findings and leave their threads open. The next review re-checks every open thread.
    - Reply with a concise rationale and resolve when dismissing an incorrect or out-of-scope finding.
 6. Every reply or revalidation also returns a durable operation. Use `wait_operation` the same way.
-7. If fixes changed the PR head, push and run one new full review for that new head.
+7. When all findings are handled, push the fixes together, once, and run one new review for that head.
+   It reviews the PR and re-checks the open threads in a single run: resolved ones are closed, the
+   others keep the gate at `findings` and say what is missing. Never push or review per finding.
+   Use `revalidate_thread` only for a thread that review left stale, or for one disputed thread when
+   the head has not changed.
 8. Call `verify_review_gate` with the final review `operationId`. Accept the gate only when it reports
    `status: completed`, `review.gate: clean`, and the reviewed and current head SHAs match.
 
@@ -103,9 +106,11 @@ intentionally repeat an otherwise identical message.
 
 - Do not search GitHub for Reviewer-local threads.
 - Do not clear review data as ordinary recovery.
-- Do not start a new full review while prior actionable threads remain undisposed.
+- Do not start a new review until every actionable thread is patched or dismissed.
 - Do not accept a review whose exact-head gate is stale.
 - Do not enter an endless review-fix loop; escalate findings that materially expand scope.
+- If two reviews in a row find a new problem in the same function or rule, stop patching it case by
+  case: change the approach, or ask the user. After four reviews of one PR, ask before a fifth.
 - GitHub mutations such as pushing, resolving local threads, merging, or deploying still require
   the user's authorization.
 
@@ -113,7 +118,7 @@ Normal sequence:
 
 ```text
 get_pr_details -> trigger_review -> wait_operation until terminal
-triage findings -> wait on any reply/revalidation operations
-if head changed: trigger_review -> wait_operation
+triage all findings -> patch or dismiss each -> push once
+if head changed: trigger_review (also re-checks open threads) -> wait_operation
 verify_review_gate -> clean exact-head result
 ```
