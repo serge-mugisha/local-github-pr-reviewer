@@ -20,6 +20,7 @@ import type {
 import { getSkills } from "./skills.js";
 import { getPrReviewConfig, getGlobalReviewConfig } from "./reviewConfig.js";
 import * as gh from "./github.js";
+import { omitGeneratedFiles } from "./reviewDiff.js";
 import { hydratePR } from "./prs.js";
 import { recordSessions } from "./sessions.js";
 import { withUsageRecording } from "./usage.js";
@@ -408,7 +409,9 @@ async function completeReview(
     const reviewPr = args.snapshot?.pr ?? refreshed;
     db.prepare("UPDATE reviews SET head_sha = ? WHERE id = ?").run(reviewPr.head_sha, reviewId);
     args.onPhase?.("fetching_diff");
-    const diff = await gh.getPRDiff(repo.owner, repo.name, pr.number, executionController.signal);
+    const { diff, omittedFiles } = omitGeneratedFiles(
+      await gh.getPRDiff(repo.owner, repo.name, pr.number, executionController.signal),
+    );
     assertLease();
     if (args.snapshot) {
       const confirmed = await hydratePR(repo, pr.number, executionController.signal);
@@ -463,6 +466,7 @@ async function completeReview(
         headSha: reviewPr.head_sha,
         baseSha: reviewPr.base_sha,
         diff,
+        omittedFiles,
         skills,
         config: args.snapshot?.config ?? {
           categories: prConfig!.categories,

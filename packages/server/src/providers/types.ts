@@ -49,6 +49,7 @@ export interface ReviewContext {
   headSha: string;
   baseSha: string;
   diff: string; // unified diff (may be chunked by caller)
+  omittedFiles?: string[]; // changed generated files left out of the diff
   skills: string; // per-repo notes/rules markdown
   config: ReviewInstructionConfig; // resolved review configuration
   existingOpenThreads: { path: string | null; line: number | null; summary: string }[];

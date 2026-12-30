@@ -215,6 +215,9 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
       : []),
     "",
     `# Diff`,
+    ...(ctx.omittedFiles?.length
+      ? [`Generated files also changed, not shown here: ${ctx.omittedFiles.join(", ")}`]
+      : []),
     "```diff",
     ctx.diff,
     "```",
