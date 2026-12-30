@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewContext } from "./types.js";
 
@@ -17,7 +18,7 @@ vi.mock("../config.js", () => ({
   loadConfig: mocks.loadConfig,
 }));
 
-import { antigravityProvider, parsePrintTimeoutMs } from "./antigravity.js";
+import { antigravityProvider, MAX_PROMPT_BYTES, parsePrintTimeoutMs } from "./antigravity.js";
 import { CliTimeoutError } from "./spawn.js";
 
 function reviewContext(): ReviewContext {
@@ -55,6 +56,46 @@ describe("antigravityProvider", () => {
       antigravity: undefined,
       codex: undefined,
     });
+  });
+
+  const section = (path: string, size: number) =>
+    `diff --git a/${path} b/${path}\n+${"x".repeat(size)}\n`;
+
+  it("moves what agy would cut from a long prompt to a file it can read", async () => {
+    const big = section("src/big.ts", 170_000);
+    let rest = "";
+    let file = "";
+    mocks.spawnCli.mockImplementation(async ({ args }: { args: string[] }) => {
+      const prompt = args.at(-1)!;
+      expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+      expect(prompt).toContain("diff --git a/src/a.ts");
+      expect(prompt).toContain("- src/big.ts");
+      expect(prompt).toContain('"summary"');
+      file = /The rest is in (.+)/.exec(prompt)![1]!;
+      rest = readFileSync(file, "utf8");
+      return {
+        exitCode: 0,
+        stdout: '```json\n{"summary":"Fine","comments":[]}\n```',
+        stderr: "",
+        combinedOutput: "",
+      };
+    });
+    const ctx = reviewContext();
+    ctx.diff = section("src/a.ts", 20_000) + big;
+
+    await antigravityProvider.review(ctx, () => {}, new AbortController().signal);
+
+    expect(rest).toBe(big);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("refuses a prompt that stays too long instead of letting agy cut it", async () => {
+    const ctx = reviewContext();
+    ctx.prBody = "x".repeat(MAX_PROMPT_BYTES);
+    await expect(
+      antigravityProvider.review(ctx, () => {}, new AbortController().signal),
+    ).rejects.toThrow("too long for agy");
+    expect(mocks.spawnCli).not.toHaveBeenCalled();
   });
 
   it("checks availability with the agy binary", async () => {

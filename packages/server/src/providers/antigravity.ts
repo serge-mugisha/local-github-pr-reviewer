@@ -1,5 +1,9 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   Provider,
+  ReviewContext,
   ReviewResult,
   ReplyResult,
   RevalidateResult,
@@ -9,6 +13,7 @@ import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./pr
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
 import { spawnCli, commandExists, formatCliFailure, CliTimeoutError } from "./spawn.js";
 import { loadConfig } from "../config.js";
+import { splitDiff } from "../reviewDiff.js";
 
 /**
  * Runs `agy --print` inside the local working copy. Antigravity replaced the
@@ -47,12 +52,44 @@ export function parsePrintTimeoutMs(value: string): number | undefined {
   return total > 0 ? total : undefined;
 }
 
+// agy silently cuts a prompt at about 192,000 characters (measured with 1.5.31), which
+// loses the output contract at its end. Counted in bytes, so that errs on the short side.
+export const MAX_PROMPT_BYTES = 180_000;
+
+/** Review with a prompt agy reads whole: diff files that do not fit go to a temporary file. */
+async function withFittingPrompt<T>(
+  ctx: ReviewContext,
+  run: (prompt: string) => Promise<T>,
+): Promise<T> {
+  const whole = buildReviewPrompt(ctx);
+  if (Buffer.byteLength(whole) <= MAX_PROMPT_BYTES) return run(whole);
+  const dir = await mkdtemp(join(tmpdir(), "pr-review-diff-"));
+  try {
+    const file = join(dir, "rest-of-diff.diff");
+    const allPaths = splitDiff(ctx.diff, 0).restFiles;
+    const frame = buildReviewPrompt({ ...ctx, diff: "", diffRest: { file, paths: allPaths } });
+    const room = Math.max(0, MAX_PROMPT_BYTES - Buffer.byteLength(frame));
+    const { diff, rest, restFiles } = splitDiff(ctx.diff, room);
+    await writeFile(file, rest);
+    return await run(buildReviewPrompt({ ...ctx, diff, diffRest: { file, paths: restFiles } }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function runAntigravity(
   prompt: string,
   cwd: string,
   onProgress?: ProviderRunProgress,
   signal?: AbortSignal,
 ): Promise<AntigravityRun> {
+  const promptBytes = Buffer.byteLength(prompt);
+  if (promptBytes > MAX_PROMPT_BYTES) {
+    throw new Error(
+      `The prompt is too long for agy (${promptBytes} bytes, limit ${MAX_PROMPT_BYTES}), which would ` +
+        "silently cut its end. Shorten the rules or description, or use another provider.",
+    );
+  }
   onProgress?.({ type: "log", data: `[antigravity] running in ${cwd}\n` });
   const cfg = loadConfig().antigravity;
   const printTimeout = cfg?.printTimeout ?? DEFAULT_PRINT_TIMEOUT;
@@ -91,8 +128,9 @@ export const antigravityProvider: Provider = {
   },
 
   async review(ctx, onProgress, signal) {
-    const prompt = buildReviewPrompt(ctx);
-    const { text, sessionIds } = await runAntigravity(prompt, ctx.cwd, onProgress, signal);
+    const { text, sessionIds } = await withFittingPrompt(ctx, (prompt) =>
+      runAntigravity(prompt, ctx.cwd, onProgress, signal),
+    );
     const parsed = parseReviewOutput(text, sessionIds);
     return { ...parsed, rawOutput: text, sessionIds } satisfies ReviewResult;
   },

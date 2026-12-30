@@ -134,6 +134,8 @@ describe("buildReviewPrompt", () => {
     });
     expect(out).toContain("## Thread 7: src/a.ts:3");
     expect(out).toContain("**ai:** Leaks");
-    expect(out).toContain("for each of these thread ids: 7.");
+    expect(out).toContain("for each of these thread ids:\n7.");
+    // One whole example object: a model once dropped the summary when it was missing here.
+    expect(out.slice(out.lastIndexOf('"summary"'))).toContain('"threadChecks"');
   });
 });

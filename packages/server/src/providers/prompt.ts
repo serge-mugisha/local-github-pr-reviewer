@@ -176,9 +176,17 @@ function recheckOutput(threads: ThreadToRecheck[]): string[] {
   if (threads.length === 0) return [];
   return [
     "",
-    'Also add a top-level "threadChecks" array to that same JSON object, with exactly one entry',
-    `for each of these thread ids: ${threads.map((t) => t.id).join(", ")}. Entry format:`,
-    '{ "id": 123, "resolved": false, "explanation": "what the current code does, and what is still missing" }',
+    "This review also re-checks earlier threads, so that same JSON object needs a third required",
+    'top-level key, "threadChecks", with exactly one entry for each of these thread ids:',
+    `${threads.map((t) => t.id).join(", ")}. The complete object, with these exact key names:`,
+    "{",
+    '  "summary": "one short paragraph, required even when there are no new findings",',
+    '  "comments": [],',
+    '  "threadChecks": [',
+    `    { "id": ${threads[0]!.id}, "resolved": false, "explanation": "what the current code does, and what is still missing" }`,
+    "  ]",
+    "}",
+    '"comments" holds new findings only, in the format above. Do not rename any key.',
   ];
 }
 
@@ -217,6 +225,13 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
     `# Diff`,
     ...(ctx.omittedFiles?.length
       ? [`Generated files also changed, not shown here: ${ctx.omittedFiles.join(", ")}`]
+      : []),
+    ...(ctx.diffRest
+      ? [
+          `This diff is too long to show in full. The rest is in ${ctx.diffRest.file}`,
+          "Read that whole file, in parts if needed, and review it like the diff below. It covers:",
+          ...ctx.diffRest.paths.map((path) => `- ${path}`),
+        ]
       : []),
     "```diff",
     ctx.diff,

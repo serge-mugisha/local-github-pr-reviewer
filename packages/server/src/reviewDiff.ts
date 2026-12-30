@@ -5,16 +5,48 @@ const GENERATED_FILE = new RegExp(
     "Podfile\\.lock|Package\\.resolved)$|\\.min\\.(js|css)$|\\.(js|css)\\.map$",
 );
 
+// Only a file header can start a line with "diff --git": content lines carry a prefix.
+function fileSections(diff: string): string[] {
+  return diff.split(/^(?=diff --git )/m).filter(Boolean);
+}
+
+function sectionPath(section: string): string | undefined {
+  return /^diff --git a\/.+ b\/(.+)$/.exec(section.split("\n", 1)[0]!)?.[1];
+}
+
+/** Keep whole files, in order, while they fit in `maxBytes`. The others come back as `rest`. */
+export function splitDiff(
+  diff: string,
+  maxBytes: number,
+): { diff: string; rest: string; restFiles: string[] } {
+  const kept: string[] = [];
+  const rest: string[] = [];
+  let left = maxBytes;
+  for (const section of fileSections(diff)) {
+    const size = Buffer.byteLength(section);
+    if (size <= left) {
+      kept.push(section);
+      left -= size;
+    } else {
+      rest.push(section);
+    }
+  }
+  return {
+    diff: kept.join(""),
+    rest: rest.join(""),
+    restFiles: rest.map((section) => sectionPath(section) ?? "(unnamed file)"),
+  };
+}
+
 /**
  * Drop generated files from a unified diff and name them, so the reviewer can
  * still open one. A diff with nothing else is returned whole.
  */
 export function omitGeneratedFiles(diff: string): { diff: string; omittedFiles: string[] } {
-  // Only a file header can start a line with "diff --git": content lines carry a prefix.
-  const sections = diff.split(/^(?=diff --git )/m);
+  const sections = fileSections(diff);
   const omittedFiles: string[] = [];
   const kept = sections.filter((section) => {
-    const path = /^diff --git a\/.+ b\/(.+)$/m.exec(section.split("\n", 1)[0]!)?.[1];
+    const path = sectionPath(section);
     if (!path || !GENERATED_FILE.test(path)) return true;
     omittedFiles.push(path);
     return false;
