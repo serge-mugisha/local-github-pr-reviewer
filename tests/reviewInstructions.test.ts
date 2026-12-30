@@ -109,4 +109,31 @@ describe("buildReviewPrompt", () => {
     expect(out).toContain("AI reviewer returned malformed JSON.");
     expect(out).toContain("Return a corrected final JSON envelope");
   });
+
+  it("asks for a verdict on earlier threads only when there are any", () => {
+    const context: ReviewContext = {
+      cwd: "/tmp/repo",
+      prTitle: "T",
+      prBody: "",
+      prNumber: 1,
+      repoSlug: "a/b",
+      headSha: "h",
+      baseSha: "b",
+      diff: "",
+      skills: "",
+      config: cfg(),
+      existingOpenThreads: [],
+    };
+    expect(buildReviewPrompt(context)).not.toContain("threadChecks");
+
+    const out = buildReviewPrompt({
+      ...context,
+      threadsToRecheck: [
+        { id: 7, path: "src/a.ts", line: 3, history: [{ author: "ai", body: "Leaks" }] },
+      ],
+    });
+    expect(out).toContain("## Thread 7: src/a.ts:3");
+    expect(out).toContain("**ai:** Leaks");
+    expect(out).toContain("for each of these thread ids: 7.");
+  });
 });

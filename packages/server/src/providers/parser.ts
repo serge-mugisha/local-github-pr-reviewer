@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ReviewComment } from "./types.js";
+import type { ReviewComment, ThreadCheck } from "./types.js";
 
 const CommentSchema = z.object({
   path: z.string().nullable().optional(),
@@ -9,10 +9,17 @@ const CommentSchema = z.object({
   body: z.string().min(1),
 });
 
+const ThreadCheckSchema = z.object({
+  id: z.number().int(),
+  resolved: z.boolean(),
+  explanation: z.string().trim().min(1),
+});
+
 const ReviewSchema = z
   .object({
     summary: z.string().default(""),
     comments: z.array(CommentSchema).default([]),
+    threadChecks: z.unknown(),
   })
   .superRefine((review, ctx) => {
     if (review.summary.trim() || review.comments.length > 0) return;
@@ -114,10 +121,26 @@ function balancedBlock(raw: string, start: number): string | null {
   return null;
 }
 
+/** Keep only complete verdicts. A bad one must not cost the whole review: its
+ *  thread is then treated as not re-checked. Conflicting verdicts on one
+ *  thread are dropped for the same reason. */
+function parseThreadChecks(value: unknown): ThreadCheck[] {
+  if (!Array.isArray(value)) return [];
+  const byId = new Map<number, ThreadCheck | null>();
+  for (const entry of value) {
+    const parsed = ThreadCheckSchema.safeParse(entry);
+    if (!parsed.success) continue;
+    const previous = byId.get(parsed.data.id);
+    const conflicts = previous === null || (previous && previous.resolved !== parsed.data.resolved);
+    byId.set(parsed.data.id, conflicts ? null : parsed.data);
+  }
+  return [...byId.values()].filter((check) => check !== null);
+}
+
 export function parseReviewOutput(
   raw: string,
   sessionIds: string[] = [],
-): { summary: string; comments: ReviewComment[] } {
+): { summary: string; comments: ReviewComment[]; threadChecks?: ThreadCheck[] } {
   const extracted = extractLastJsonBlock(raw);
   if (extracted.malformedFence) {
     throw new ReviewOutputParseError(
@@ -146,7 +169,8 @@ export function parseReviewOutput(
     const summary =
       result.summary.trim() ||
       `Review completed with ${comments.length} finding${comments.length === 1 ? "" : "s"}.`;
-    return { summary, comments };
+    const threadChecks = parseThreadChecks(result.threadChecks);
+    return { summary, comments, ...(threadChecks.length ? { threadChecks } : {}) };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new ReviewOutputParseError(

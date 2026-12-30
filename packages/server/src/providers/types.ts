@@ -6,9 +6,24 @@ export interface ReviewComment {
   body: string;
 }
 
+/** The verdict of a review on an earlier thread it was asked to re-check. */
+export interface ThreadCheck {
+  id: number;
+  resolved: boolean;
+  explanation: string;
+}
+
+export interface ThreadToRecheck {
+  id: number;
+  path: string | null;
+  line: number | null;
+  history: { author: "ai" | "user"; body: string }[];
+}
+
 export interface ReviewResult {
   summary: string;
   comments: ReviewComment[];
+  threadChecks?: ThreadCheck[];
   rawOutput: string;
   /** Chat session id(s) the CLI persisted for this run, if any. Tracked so
    *  they can be deleted when the PR is purged. */
@@ -37,6 +52,8 @@ export interface ReviewContext {
   skills: string; // per-repo notes/rules markdown
   config: ReviewInstructionConfig; // resolved review configuration
   existingOpenThreads: { path: string | null; line: number | null; summary: string }[];
+  /** Open threads last checked on an older head; this review judges them too. */
+  threadsToRecheck?: ThreadToRecheck[];
   retryFeedback?: string; // parser feedback supplied only after an invalid provider response
 }
 

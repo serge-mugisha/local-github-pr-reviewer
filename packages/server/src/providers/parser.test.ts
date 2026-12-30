@@ -173,6 +173,28 @@ corrected version below
   });
 });
 
+describe("parseReviewOutput thread checks", () => {
+  const parse = (threadChecks: unknown) =>
+    parseReviewOutput(JSON.stringify({ summary: "Fine", comments: [], threadChecks })).threadChecks;
+
+  it("keeps complete verdicts and drops malformed or contradictory ones", () => {
+    expect(
+      parse([
+        { id: 1, resolved: true, explanation: "Fixed" },
+        { id: 2, resolved: true },
+        { id: 3, resolved: true, explanation: "Yes" },
+        { id: 3, resolved: false, explanation: "No" },
+        "nonsense",
+      ]),
+    ).toEqual([{ id: 1, resolved: true, explanation: "Fixed" }]);
+  });
+
+  it("does not reject a review over an unusable list", () => {
+    expect(parse("none")).toBeUndefined();
+    expect(parse(undefined)).toBeUndefined();
+  });
+});
+
 describe("parseRevalidateOutput", () => {
   it("returns the resolved flag and explanation", () => {
     const raw = '```json\n{"resolved": true, "explanation": "Fixed in src/foo.ts:42."}\n```';

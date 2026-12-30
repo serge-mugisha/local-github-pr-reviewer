@@ -209,8 +209,8 @@ export const claudeProvider: Provider = {
   async review(ctx, onProgress, signal) {
     const prompt = buildReviewPrompt(ctx);
     const { text, sessionIds } = await runClaude(prompt, ctx.cwd, onProgress, signal);
-    const { summary, comments } = parseReviewOutput(text, sessionIds);
-    return { summary, comments, rawOutput: text, sessionIds } satisfies ReviewResult;
+    const parsed = parseReviewOutput(text, sessionIds);
+    return { ...parsed, rawOutput: text, sessionIds } satisfies ReviewResult;
   },
 
   async reply(ctx, onProgress, signal) {

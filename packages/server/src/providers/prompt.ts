@@ -1,4 +1,4 @@
-import type { ReviewContext, ReplyContext, RevalidateContext } from "./types.js";
+import type { ReviewContext, ReplyContext, RevalidateContext, ThreadToRecheck } from "./types.js";
 import type { ReviewInstructionConfig } from "./types.js";
 import { CATEGORIES, getCategory, getStrictness } from "../reviewCatalog.js";
 
@@ -143,7 +143,47 @@ Both top-level keys are required, and "summary" must be a non-empty paragraph
 even when "comments" is empty.
 `.trim();
 
+const THREAD_DECISION_RULES = [
+  "- If the concern is fully addressed, set resolved=true.",
+  "- If partially addressed or unaddressed, set resolved=false and explain exactly what is still missing.",
+  "- If the original concern no longer applies (e.g., the code was removed), set resolved=true and say so.",
+];
+
+function threadLabel(path: string | null, line: number | null): string {
+  return path ? `${path}${line != null ? `:${line}` : ""}` : "(PR-level)";
+}
+
+function recheckSection(threads: ThreadToRecheck[]): string[] {
+  if (threads.length === 0) return [];
+  return [
+    "",
+    "# Open threads to re-check",
+    "These findings were raised on an earlier commit of this PR. Besides reviewing the diff,",
+    "decide for each one whether the current code addresses it. Look at the actual code; do not",
+    "just trust the conversation, and look for problems the fix itself introduced. Line numbers",
+    "may have moved.",
+    ...THREAD_DECISION_RULES,
+    "Do not repeat a thread's finding in comments. A new problem caused by a fix is a new comment.",
+    ...threads.flatMap((t) => [
+      "",
+      `## Thread ${t.id}: ${threadLabel(t.path, t.line)}`,
+      ...t.history.map((m) => `**${m.author}:** ${m.body}`),
+    ]),
+  ];
+}
+
+function recheckOutput(threads: ThreadToRecheck[]): string[] {
+  if (threads.length === 0) return [];
+  return [
+    "",
+    'Also add a top-level "threadChecks" array to that same JSON object, with exactly one entry',
+    `for each of these thread ids: ${threads.map((t) => t.id).join(", ")}. Entry format:`,
+    '{ "id": 123, "resolved": false, "explanation": "what the current code does, and what is still missing" }',
+  ];
+}
+
 export function buildReviewPrompt(ctx: ReviewContext): string {
+  const recheck = ctx.threadsToRecheck ?? [];
   const threads = ctx.existingOpenThreads.length
     ? ctx.existingOpenThreads
         .map(
@@ -164,6 +204,7 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
     "",
     `# Existing open threads — do NOT duplicate these`,
     threads,
+    ...recheckSection(recheck),
     ...(ctx.retryFeedback
       ? [
           "",
@@ -179,6 +220,7 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
     "```",
     "",
     OUTPUT_INSTRUCTIONS,
+    ...recheckOutput(recheck),
   ].join("\n");
 }
 
@@ -254,9 +296,7 @@ export function buildRevalidatePrompt(ctx: RevalidateContext): string {
     history,
     "",
     "Now: investigate the current code and decide.",
-    "- If the concern is fully addressed, set resolved=true.",
-    "- If partially addressed or unaddressed, set resolved=false and explain exactly what is still missing.",
-    "- If the original concern no longer applies (e.g., the code was removed), set resolved=true and say so.",
+    ...THREAD_DECISION_RULES,
     "",
     REVALIDATE_OUTPUT,
   ].join("\n");

@@ -15,6 +15,7 @@ import type {
   ReviewResult,
   ReplyContext,
   RevalidateContext,
+  ThreadCheck,
 } from "./providers/types.js";
 import { getSkills } from "./skills.js";
 import { getPrReviewConfig, getGlobalReviewConfig } from "./reviewConfig.js";
@@ -98,6 +99,28 @@ export function reconcileInterruptedReviews(db: Database.Database = getDb()): nu
 function fingerprint(path: string | null, line: number | null, body: string): string {
   const head = body.replace(/\s+/g, " ").trim().slice(0, 200);
   return `${path ?? ""}|${line ?? ""}|${head}`;
+}
+
+/** Publish a review's verdict on an earlier thread. Skipped when the thread was
+ *  closed or re-checked on this head while the review ran: that is newer. */
+function applyThreadCheck(db: Database.Database, check: ThreadCheck, headSha: string): void {
+  const updated = db
+    .prepare(
+      `UPDATE threads SET stale = 0, last_seen_sha = ?, status = ?
+       WHERE id = ? AND status = 'open' AND last_seen_sha != ?`,
+    )
+    .run(headSha, check.resolved ? "resolved" : "open", check.id, headSha);
+  if (updated.changes === 0) return;
+  db.prepare(
+    `INSERT INTO comments (thread_id, author, body, head_sha, kind, created_at)
+     VALUES (?, 'ai', ?, ?, ?, ?)`,
+  ).run(
+    check.id,
+    check.explanation,
+    headSha,
+    check.resolved ? "revalidate-resolved" : "revalidate-unresolved",
+    now(),
+  );
 }
 
 export interface RunReviewArgs {
@@ -408,6 +431,20 @@ async function completeReview(
       )
       .all(refreshed.id) as (ThreadRow & { first_body: string | null })[];
 
+    // Threads last checked on an older head are judged in this same run, so a
+    // new head costs one provider run instead of one more per open thread.
+    const recheckRows = existingOpen.filter((t) => t.last_seen_sha !== reviewPr.head_sha);
+    const recheckIds = new Set(recheckRows.map((t) => t.id));
+    const threadHistory = db.prepare(
+      "SELECT author, body FROM comments WHERE thread_id = ? ORDER BY id ASC",
+    );
+    const threadsToRecheck = recheckRows.map((t) => ({
+      id: t.id,
+      path: t.file_path,
+      line: t.line,
+      history: threadHistory.all(t.id) as { author: "ai" | "user"; body: string }[],
+    }));
+
     args.onPhase?.("preparing_worktree");
     const wt = await preparePrHeadWorktree({
       repo,
@@ -437,16 +474,21 @@ async function completeReview(
           pathExclude: prConfig!.pathExclude,
         },
         existingOpenThreads:
-          args.snapshot?.openThreads.map((thread) => ({
-            path: thread.path,
-            line: thread.line,
-            summary: thread.summary,
-          })) ??
-          existingOpen.map((t) => ({
-            path: t.file_path,
-            line: t.line,
-            summary: (t.first_body ?? "").slice(0, 200),
-          })),
+          args.snapshot?.openThreads
+            .filter((thread) => !recheckIds.has(thread.id))
+            .map((thread) => ({
+              path: thread.path,
+              line: thread.line,
+              summary: thread.summary,
+            })) ??
+          existingOpen
+            .filter((t) => !recheckIds.has(t.id))
+            .map((t) => ({
+              path: t.file_path,
+              line: t.line,
+              summary: (t.first_body ?? "").slice(0, 200),
+            })),
+        threadsToRecheck,
       };
 
       args.onPhase?.("running_provider");
@@ -484,9 +526,17 @@ async function completeReview(
       assertLease();
       recordSessions(reviewPr.id, providerId, result.sessionIds, wt.cwd);
 
-      // Dedupe + insert
+      const threadChecks = new Map(
+        (result.threadChecks ?? [])
+          .filter((check) => recheckIds.has(check.id))
+          .map((check) => [check.id, check]),
+      );
+
+      // Dedupe + insert. A finding on a thread this run resolved is new.
       const existingFps = new Set(
-        existingOpen.map((t) => fingerprint(t.file_path, t.line, t.first_body ?? "")),
+        existingOpen
+          .filter((t) => !threadChecks.get(t.id)?.resolved)
+          .map((t) => fingerprint(t.file_path, t.line, t.first_body ?? "")),
       );
       let added = 0;
       let staleMarked = 0;
@@ -510,6 +560,11 @@ async function completeReview(
           "UPDATE threads SET stale = 1 WHERE id = ? AND last_seen_sha != ?",
         );
         for (const thread of existingOpen) {
+          const check = threadChecks.get(thread.id);
+          if (check) {
+            applyThreadCheck(db, check, reviewPr.head_sha);
+            continue;
+          }
           staleMarked += markStale.run(thread.id, reviewPr.head_sha).changes;
         }
         for (const c of result.comments) {
@@ -536,7 +591,11 @@ async function completeReview(
         const published = reviewFinish.run(
           "done",
           result.summary,
-          JSON.stringify({ summary: result.summary, comments: result.comments }),
+          JSON.stringify({
+            summary: result.summary,
+            comments: result.comments,
+            ...(threadChecks.size ? { threadChecks: [...threadChecks.values()] } : {}),
+          }),
           now(),
           null,
           added,
