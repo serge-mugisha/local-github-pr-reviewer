@@ -204,6 +204,45 @@ describe("startReview", () => {
     ).toEqual({ status: "done", summary: "Validated second response" });
   });
 
+  it("records the usage of every attempt without forwarding it as progress", async () => {
+    const onProgress = vi.fn();
+    const usage = {
+      model: "m",
+      inputTokens: 1,
+      cacheWriteTokens: 2,
+      cacheReadTokens: 3,
+      outputTokens: 4,
+      costUsd: 0.5,
+    };
+    mocks.review
+      .mockImplementationOnce(async (_ctx, progress) => {
+        progress({ type: "usage", usage });
+        throw new ReviewOutputParseError("invalid", "not json");
+      })
+      .mockImplementationOnce(async (_ctx, progress) => {
+        progress({ type: "usage", usage });
+        return { summary: "Fine", comments: [], rawOutput: "" };
+      });
+
+    await startReview({ repo, pr: mocks.pr, providerId: "test", onProgress }).completion;
+
+    const rows = mocks.db.prepare("SELECT * FROM provider_runs").all();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      pr_id: mocks.pr.id,
+      kind: "review",
+      provider: "test",
+      model: "m",
+      head_sha: "head",
+      input_tokens: 1,
+      cache_write_tokens: 2,
+      cache_read_tokens: 3,
+      output_tokens: 4,
+      cost_usd: 0.5,
+    });
+    expect(onProgress.mock.calls.some(([event]) => event.type === "usage")).toBe(false);
+  });
+
   it("fails the review explicitly when both provider responses are invalid", async () => {
     mocks.review
       .mockRejectedValueOnce(new ReviewOutputParseError("first invalid response", "bad one"))

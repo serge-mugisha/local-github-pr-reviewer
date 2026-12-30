@@ -100,6 +100,46 @@ describe("claudeProvider launch", () => {
   });
 });
 
+describe("claudeProvider usage", () => {
+  it("reports usage over all models even when the output is rejected", async () => {
+    vi.resetAllMocks();
+    mocks.loadConfig.mockReturnValue({});
+    mocks.spawnCli.mockResolvedValue({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        result: "no json here",
+        total_cost_usd: 0.3,
+        modelUsage: {
+          small: { inputTokens: 1, outputTokens: 1, costUSD: 0.1 },
+          main: {
+            inputTokens: 10,
+            outputTokens: 20,
+            cacheReadInputTokens: 30,
+            cacheCreationInputTokens: 40,
+            costUSD: 0.2,
+          },
+        },
+      }),
+      combinedOutput: "",
+    });
+    const onProgress = vi.fn();
+
+    await expect(claudeProvider.review(reviewContext(), onProgress)).rejects.toThrow();
+    expect(onProgress).toHaveBeenCalledWith({
+      type: "usage",
+      usage: {
+        model: "main",
+        inputTokens: 11,
+        cacheWriteTokens: 40,
+        cacheReadTokens: 30,
+        outputTokens: 21,
+        costUsd: 0.3,
+      },
+    });
+  });
+});
+
 describe("claudeProvider failures", () => {
   beforeEach(() => {
     vi.resetAllMocks();

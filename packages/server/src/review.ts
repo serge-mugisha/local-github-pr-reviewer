@@ -21,6 +21,7 @@ import { getPrReviewConfig, getGlobalReviewConfig } from "./reviewConfig.js";
 import * as gh from "./github.js";
 import { hydratePR } from "./prs.js";
 import { recordSessions } from "./sessions.js";
+import { withUsageRecording } from "./usage.js";
 import { preparePrHeadWorktree, type PrWorktree } from "./prWorktree.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -451,9 +452,18 @@ async function completeReview(
       args.onPhase?.("running_provider");
       let result: ReviewResult | undefined;
       let attemptContext = ctx;
+      const runProgress = withUsageRecording(
+        {
+          prId: reviewPr.id,
+          kind: "review",
+          provider: providerId,
+          headSha: reviewPr.head_sha,
+        },
+        onProgress,
+      );
       for (let attempt = 1; attempt <= MAX_PROVIDER_OUTPUT_ATTEMPTS; attempt++) {
         try {
-          result = await provider.review(attemptContext, onProgress, executionController.signal);
+          result = await provider.review(attemptContext, runProgress, executionController.signal);
           break;
         } catch (error) {
           if (!(error instanceof ReviewOutputParseError)) throw error;
@@ -843,7 +853,14 @@ async function prepareReply(
       skills: getSkills(repo.id),
     };
 
-    const result = await provider.reply(ctx, onProgress, signal);
+    const result = await provider.reply(
+      ctx,
+      withUsageRecording(
+        { prId: refreshed.id, kind: "reply", provider: providerId, headSha: refreshed.head_sha },
+        onProgress,
+      ),
+      signal,
+    );
     recordSessions(refreshed.id, providerId, result.sessionIds, wt.cwd);
     return {
       publish: () => {
@@ -910,7 +927,19 @@ async function prepareRevalidate(
       skills: getSkills(repo.id),
     };
 
-    const result = await provider.revalidate(ctx, onProgress, signal);
+    const result = await provider.revalidate(
+      ctx,
+      withUsageRecording(
+        {
+          prId: refreshed.id,
+          kind: "revalidate",
+          provider: providerId,
+          headSha: refreshed.head_sha,
+        },
+        onProgress,
+      ),
+      signal,
+    );
     recordSessions(refreshed.id, providerId, result.sessionIds, wt.cwd);
     return {
       publish: () => {

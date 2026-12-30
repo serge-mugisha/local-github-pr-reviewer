@@ -3,7 +3,8 @@ import type {
   ReviewResult,
   ReplyResult,
   RevalidateResult,
-  ProviderProgress,
+  ProviderRunProgress,
+  ProviderUsage,
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
@@ -22,6 +23,7 @@ import { readdir, rm } from "node:fs/promises";
 interface CodexRun {
   text: string;
   sessionIds: string[];
+  usage: ProviderUsage | null;
 }
 
 // `codex exec --json` emits one JSON event per line. We only need the session
@@ -30,6 +32,12 @@ interface CodexEvent {
   type?: string;
   thread_id?: string;
   item?: { type?: string; text?: string };
+  usage?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    output_tokens?: number;
+  };
 }
 
 function isAuthError(text: string): boolean {
@@ -44,6 +52,7 @@ const AUTH_HELP =
 function parseCodexEvents(stdout: string): CodexRun {
   let text = "";
   const sessionIds: string[] = [];
+  let usage: ProviderUsage | null = null;
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -58,14 +67,25 @@ function parseCodexEvents(stdout: string): CodexRun {
     if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item.text != null) {
       text = ev.item.text;
     }
+    if (ev.type === "turn.completed" && ev.usage) {
+      const cached = ev.usage.cached_input_tokens ?? 0;
+      const written = ev.usage.cache_write_input_tokens ?? 0;
+      usage = {
+        // Codex counts cached tokens as part of input_tokens.
+        inputTokens: Math.max(0, (ev.usage.input_tokens ?? 0) - cached - written),
+        cacheWriteTokens: written,
+        cacheReadTokens: cached,
+        outputTokens: ev.usage.output_tokens ?? 0,
+      };
+    }
   }
-  return { text, sessionIds };
+  return { text, sessionIds, usage };
 }
 
 async function runCodex(
   prompt: string,
   cwd: string,
-  onProgress?: ProviderProgress,
+  onProgress?: ProviderRunProgress,
   signal?: AbortSignal,
 ): Promise<CodexRun> {
   onProgress?.({ type: "log", data: `[codex] running in ${cwd}\n` });
@@ -99,6 +119,12 @@ async function runCodex(
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);
   }
   const run = parseCodexEvents(res.stdout);
+  if (run.usage) {
+    onProgress?.({
+      type: "usage",
+      usage: { ...run.usage, ...(cfg?.model ? { model: cfg.model } : {}) },
+    });
+  }
   if (!run.text.trim()) {
     const failure = formatCliFailure("codex", res, "produced no assistant output");
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);

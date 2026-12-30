@@ -3,7 +3,7 @@ import type {
   ReviewResult,
   ReplyResult,
   RevalidateResult,
-  ProviderProgress,
+  ProviderRunProgress,
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
@@ -50,7 +50,7 @@ export function parsePrintTimeoutMs(value: string): number | undefined {
 async function runAntigravity(
   prompt: string,
   cwd: string,
-  onProgress?: ProviderProgress,
+  onProgress?: ProviderRunProgress,
   signal?: AbortSignal,
 ): Promise<AntigravityRun> {
   onProgress?.({ type: "log", data: `[antigravity] running in ${cwd}\n` });

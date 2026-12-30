@@ -219,6 +219,23 @@ export function migrateDatabase(db: Database.Database): void {
       UNIQUE(pr_id, provider, session_id)
     );
 
+    -- Tokens each provider run consumed, for measuring what reviews cost.
+    CREATE TABLE IF NOT EXISTS provider_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      pr_id INTEGER NOT NULL REFERENCES prs(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT,
+      head_sha TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL,
+      cache_write_tokens INTEGER NOT NULL,
+      cache_read_tokens INTEGER NOT NULL,
+      output_tokens INTEGER NOT NULL,
+      cost_usd REAL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_provider_runs_pr ON provider_runs(pr_id);
     CREATE INDEX IF NOT EXISTS idx_threads_pr ON threads(pr_id);
     CREATE INDEX IF NOT EXISTS idx_comments_thread ON comments(thread_id);
     CREATE INDEX IF NOT EXISTS idx_thread_actions_thread ON thread_actions(thread_id);

@@ -119,4 +119,27 @@ describe("codexProvider invocation", () => {
     const { args } = mocks.spawnCli.mock.calls[0]![0] as { args: string[] };
     expect(args[args.indexOf("--effort") + 1]).toBe("medium");
   });
+
+  it("reports token usage without counting cached input twice", async () => {
+    const events = [
+      { type: "item.completed", item: { type: "agent_message", text: "no json" } },
+      {
+        type: "turn.completed",
+        usage: { input_tokens: 100, cached_input_tokens: 60, output_tokens: 7 },
+      },
+    ];
+    mocks.spawnCli.mockResolvedValue({
+      exitCode: 0,
+      stderr: "",
+      stdout: events.map((event) => JSON.stringify(event)).join("\n"),
+      combinedOutput: "",
+    });
+    const onProgress = vi.fn();
+
+    await expect(codexProvider.review(reviewContext(), onProgress)).rejects.toThrow();
+    expect(onProgress).toHaveBeenCalledWith({
+      type: "usage",
+      usage: { inputTokens: 40, cacheWriteTokens: 0, cacheReadTokens: 60, outputTokens: 7 },
+    });
+  });
 });

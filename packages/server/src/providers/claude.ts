@@ -3,7 +3,8 @@ import type {
   ReviewResult,
   ReplyResult,
   RevalidateResult,
-  ProviderProgress,
+  ProviderRunProgress,
+  ProviderUsage,
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
@@ -48,6 +49,39 @@ interface ClaudeJsonResult {
   is_error?: boolean;
   error?: string;
   session_id?: string;
+  total_cost_usd?: number;
+  modelUsage?: Record<
+    string,
+    {
+      inputTokens?: number;
+      cacheCreationInputTokens?: number;
+      cacheReadInputTokens?: number;
+      outputTokens?: number;
+      costUSD?: number;
+    }
+  >;
+}
+
+/** Total over every model the run used, labelled with the most expensive one. */
+function claudeUsage(parsed: ClaudeJsonResult): ProviderUsage | null {
+  const models = Object.entries(parsed.modelUsage ?? {});
+  if (models.length === 0) return null;
+  models.sort(([, a], [, b]) => (b.costUSD ?? 0) - (a.costUSD ?? 0));
+  const usage: ProviderUsage = {
+    model: models[0]![0],
+    inputTokens: 0,
+    cacheWriteTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    costUsd: parsed.total_cost_usd,
+  };
+  for (const [, m] of models) {
+    usage.inputTokens += m.inputTokens ?? 0;
+    usage.cacheWriteTokens += m.cacheCreationInputTokens ?? 0;
+    usage.cacheReadTokens += m.cacheReadInputTokens ?? 0;
+    usage.outputTokens += m.outputTokens ?? 0;
+  }
+  return usage;
 }
 
 interface ClaudeRun {
@@ -58,7 +92,7 @@ interface ClaudeRun {
 async function runClaude(
   prompt: string,
   cwd: string,
-  onProgress?: ProviderProgress,
+  onProgress?: ProviderRunProgress,
   signal?: AbortSignal,
 ): Promise<ClaudeRun> {
   onProgress?.({ type: "log", data: `[claude] running in ${cwd}\n` });
@@ -107,6 +141,8 @@ async function runClaude(
     parsed = null;
   }
   if (parsed) {
+    const usage = claudeUsage(parsed);
+    if (usage) onProgress?.({ type: "usage", usage });
     if (parsed.is_error) throw new Error(parsed.error || "claude reported an error");
     return {
       text: parsed.result ?? "",

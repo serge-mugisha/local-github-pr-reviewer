@@ -81,23 +81,44 @@ export interface ProviderProgress {
   (event: { type: "log" | "stdout" | "stderr"; data: string }): void;
 }
 
+/** Tokens one provider run consumed. `inputTokens` excludes cached tokens. */
+export interface ProviderUsage {
+  model?: string;
+  inputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  /** API-price equivalent, when the CLI reports one. */
+  costUsd?: number;
+}
+
+/** What a provider reports while it runs. Usage is an event rather than part of
+ *  the result so runs whose output is rejected are counted too. */
+export interface ProviderRunProgress {
+  (
+    event:
+      | { type: "log" | "stdout" | "stderr"; data: string }
+      | { type: "usage"; usage: ProviderUsage },
+  ): void;
+}
+
 export interface Provider {
   id: "claude" | "antigravity" | "codex" | string;
   displayName: string;
   isAvailable(): Promise<boolean>;
   review(
     ctx: ReviewContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<ReviewResult>;
   reply(
     ctx: ReplyContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<ReplyResult>;
   revalidate(
     ctx: RevalidateContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<RevalidateResult>;
   /** Delete the on-disk chat sessions this provider persisted for the given
