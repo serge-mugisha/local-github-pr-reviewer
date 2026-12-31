@@ -21,6 +21,8 @@ import {
 
 export const OPERATION_POLL_INTERVAL_MS = 20_000;
 export const MAX_OPERATION_WAIT_MS = 25_000;
+/** Reviews one PR gets before an agent should ask the user for another. */
+export const REVIEWS_BEFORE_ASKING = 4;
 
 export type OperationStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ReviewGate = "pending" | "clean" | "findings" | "stale" | "failed";
@@ -48,6 +50,8 @@ export interface OperationSnapshot {
   nextAction?: { tool: "wait_operation"; arguments: { operationId: string; waitMs: number } };
   result?: unknown;
   error?: string;
+  /** Set once a PR has used its reviews: the agent should ask the user first. */
+  warning?: string;
   review?: {
     reviewId?: number;
     reviewedHeadSha: string | null;
@@ -239,12 +243,37 @@ function reviewResult(
   };
 }
 
+/** Late reviews do find real problems, so this only warns and never blocks. */
+function reviewLimitWarning(
+  work: WorkItemRow,
+  payload: WorkPayload,
+  gate: ReviewGate | undefined,
+): string | undefined {
+  if (payload.kind !== "review" || gate === "clean" || gate === "failed") return undefined;
+  const { earlier } = getDb()
+    .prepare(
+      `SELECT COUNT(*) AS earlier FROM reviews
+       WHERE pr_id = ? AND status = 'done' AND finished_at < ?`,
+    )
+    .get(payload.prId, work.created_at) as { earlier: number };
+  const round = earlier + 1;
+  if (gate === "pending") {
+    return round > REVIEWS_BEFORE_ASKING
+      ? `This is review ${round} of this PR, past the limit of ${REVIEWS_BEFORE_ASKING}. If the user has not agreed to it, tell them now. Ask them before you start another one.`
+      : undefined;
+  }
+  return round >= REVIEWS_BEFORE_ASKING
+    ? `This was review ${round} of this PR, and the PR is not clean at its current head. Ask the user before you start another one: say what is still open and whether a different approach would settle it.`
+    : undefined;
+}
+
 export function operationSnapshot(work: WorkItemRow, created = false): OperationSnapshot {
   const payload = JSON.parse(work.payload) as WorkPayload;
   const status = canonicalStatus(work.status);
   const terminal = status === "completed" || status === "failed" || status === "cancelled";
   const result = work.result ? (JSON.parse(work.result) as unknown) : undefined;
   const review = reviewResult(work, payload);
+  const warning = reviewLimitWarning(work, payload, review?.gate);
   const statusMessage =
     status === "queued"
       ? "Queued for the detached Reviewer worker."
@@ -272,6 +301,7 @@ export function operationSnapshot(work: WorkItemRow, created = false): Operation
     expiresAt: work.expires_at ?? null,
     attempt: work.attempt_count,
     statusMessage,
+    ...(warning ? { warning } : {}),
     ...(terminal
       ? {}
       : {

@@ -20,6 +20,17 @@ export interface ThreadToRecheck {
   history: { author: "ai" | "user"; body: string }[];
 }
 
+/** A closed thread the author answered. Later reviews see it so they do not
+ *  raise the same point again. */
+export interface SettledThread {
+  path: string | null;
+  line: number | null;
+  finding: string;
+  authorAnswer: string;
+  /** What the reviewer said after that answer, if anything. */
+  reviewerReply: string | null;
+}
+
 export interface ReviewResult {
   summary: string;
   comments: ReviewComment[];
@@ -56,6 +67,7 @@ export interface ReviewContext {
   existingOpenThreads: { path: string | null; line: number | null; summary: string }[];
   /** Open threads last checked on an older head; this review judges them too. */
   threadsToRecheck?: ThreadToRecheck[];
+  settledThreads?: SettledThread[];
   retryFeedback?: string; // parser feedback supplied only after an invalid provider response
 }
 
