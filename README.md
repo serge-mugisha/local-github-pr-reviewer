@@ -124,6 +124,10 @@ reasoning effort in `config.json` if needed:
 }
 ```
 
+Without a `model`, Codex uses the one in your own Codex config. The effort is always
+passed (default: `medium`). Apps, plugins, web search, subagents and the browser, computer
+and image tools are switched off for review runs, which do not use them.
+
 ## Run
 
 ```bash

@@ -8,6 +8,7 @@ import type {
   ReplyResult,
   RevalidateResult,
   ProviderRunProgress,
+  ProviderUsage,
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
@@ -23,6 +24,37 @@ import { splitDiff } from "../reviewDiff.js";
 interface AntigravityRun {
   text: string;
   sessionIds: string[];
+}
+
+/** What `--output-format json` prints once the run ends. */
+interface AntigravityEnvelope {
+  status: string;
+  response?: string;
+  usage?: { input_tokens?: number; cache_read_tokens?: number; output_tokens?: number };
+}
+
+/** Null when stdout is not the envelope, for example plain text from an older agy. */
+function parseEnvelope(stdout: string): AntigravityEnvelope | null {
+  try {
+    const parsed = JSON.parse(stdout) as Partial<AntigravityEnvelope> | null;
+    return typeof parsed?.status === "string" ? (parsed as AntigravityEnvelope) : null;
+  } catch {
+    return null;
+  }
+}
+
+function antigravityUsage(
+  usage: NonNullable<AntigravityEnvelope["usage"]>,
+  model: string | undefined,
+): ProviderUsage {
+  return {
+    ...(model ? { model } : {}),
+    // agy leaves cached tokens out of input_tokens and counts thinking in output_tokens.
+    inputTokens: usage.input_tokens ?? 0,
+    cacheWriteTokens: 0,
+    cacheReadTokens: usage.cache_read_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+  };
 }
 
 function isAuthError(text: string): boolean {
@@ -93,7 +125,13 @@ async function runAntigravity(
   onProgress?.({ type: "log", data: `[antigravity] running in ${cwd}\n` });
   const cfg = loadConfig().antigravity;
   const printTimeout = cfg?.printTimeout ?? DEFAULT_PRINT_TIMEOUT;
-  const args = ["--dangerously-skip-permissions", "--print-timeout", printTimeout];
+  const args = [
+    "--dangerously-skip-permissions",
+    "--print-timeout",
+    printTimeout,
+    "--output-format",
+    "json",
+  ];
   if (cfg?.sandbox ?? false) args.push("--sandbox");
   if (cfg?.model) args.push("--model", cfg.model);
   args.push("--print", prompt);
@@ -110,12 +148,19 @@ async function runAntigravity(
         "hung; run `agy --print` by hand in this checkout to see where it stops.",
     );
   }
+  const envelope = parseEnvelope(res.stdout);
+  if (envelope?.usage) {
+    onProgress?.({ type: "usage", usage: antigravityUsage(envelope.usage, cfg?.model) });
+  }
   if (res.exitCode !== 0) {
     const failure = formatCliFailure("agy", res);
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);
   }
-  if (res.stdout.trim()) return { text: res.stdout, sessionIds: [] };
-  const failure = formatCliFailure("agy", res, "produced no assistant output");
+  const text = envelope ? (envelope.response ?? "") : res.stdout;
+  const finished = !envelope || envelope.status === "SUCCESS";
+  if (finished && text.trim()) return { text, sessionIds: [] };
+  const reason = finished ? "produced no assistant output" : `ended as ${envelope?.status}`;
+  const failure = formatCliFailure("agy", res, reason);
   throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);
 }
 
@@ -162,9 +207,8 @@ export const antigravityProvider: Provider = {
   },
 
   async deleteSessions() {
-    // `agy --print` does not expose a per-run conversation id. Avoid deleting
-    // Antigravity's workspace database because it can contain unrelated user
-    // history for the same checkout.
+    // Antigravity keeps its conversations in a shared store with no documented way
+    // to delete a single one, and that store also holds unrelated user history.
     return 0;
   },
 };

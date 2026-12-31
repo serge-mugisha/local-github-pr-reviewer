@@ -126,6 +126,8 @@ describe("antigravityProvider", () => {
       "--dangerously-skip-permissions",
       "--print-timeout",
       "15m",
+      "--output-format",
+      "json",
       "--print",
       expect.stringContaining("Test PR"),
     ]);
@@ -163,12 +165,58 @@ describe("antigravityProvider", () => {
       "--dangerously-skip-permissions",
       "--print-timeout",
       "45s",
+      "--output-format",
+      "json",
       "--sandbox",
       "--model",
       "Gemini 3.1 Pro (High)",
       "--print",
       expect.stringContaining("Why?"),
     ]);
+  });
+
+  const envelope = (fields: object) => ({
+    exitCode: 0,
+    stderr: "",
+    combinedOutput: "",
+    stdout: JSON.stringify({ status: "SUCCESS", response: "", ...fields }),
+  });
+
+  it("reads the review out of agy's JSON and reports its token usage", async () => {
+    mocks.spawnCli.mockResolvedValue(
+      envelope({
+        response: '```json\n{"summary":"ok","comments":[]}\n```',
+        usage: { input_tokens: 40, cache_read_tokens: 60, output_tokens: 7, thinking_tokens: 5 },
+      }),
+    );
+    const onProgress = vi.fn();
+
+    const result = await antigravityProvider.review(reviewContext(), onProgress);
+
+    expect(result.summary).toBe("ok");
+    expect(result.rawOutput).not.toContain("SUCCESS");
+    expect(onProgress).toHaveBeenCalledWith({
+      type: "usage",
+      usage: { inputTokens: 40, cacheWriteTokens: 0, cacheReadTokens: 60, outputTokens: 7 },
+    });
+  });
+
+  it("does not accept the partial answer of a run that did not finish", async () => {
+    mocks.spawnCli.mockResolvedValue(
+      envelope({ status: "INTERRUPTED", response: '{"summary":"ok","comments":[]}' }),
+    );
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy ended as INTERRUPTED",
+    );
+  });
+
+  it("fails clearly when the finished run has an empty answer", async () => {
+    mocks.spawnCli.mockResolvedValue(envelope({}));
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy produced no assistant output",
+    );
   });
 
   it("retains the original auth error before suggesting a fix", async () => {

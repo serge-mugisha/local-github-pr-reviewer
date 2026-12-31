@@ -20,6 +20,13 @@ import { readdir, rm } from "node:fs/promises";
  * diff and is the conservative default for a reviewer (overridable in config).
  */
 
+// Set here so that a review does not follow the effort of the personal Codex config.
+const DEFAULT_EFFORT = "medium";
+
+// Codex features a review never uses. Their tool definitions are sent with every
+// model call and were about a quarter of what a run started with.
+const UNUSED_FEATURES = ["apps", "plugins", "image_generation", "browser_use", "computer_use"];
+
 interface CodexRun {
   text: string;
   sessionIds: string[];
@@ -98,13 +105,17 @@ async function runCodex(
     "--json",
     "-c",
     "features.remote_models=false",
+    ...UNUSED_FEATURES.flatMap((feature) => ["-c", `features.${feature}=false`]),
+    "--no-subagents",
+    "--web-search",
+    "disabled",
     "--skip-git-repo-check",
     "-C",
     cwd,
   ];
   args.push("-s", cfg?.sandbox ?? "read-only");
   if (cfg?.model) args.push("-m", cfg.model);
-  if (cfg?.effort) args.push("--effort", cfg.effort);
+  args.push("--effort", cfg?.effort ?? DEFAULT_EFFORT);
   const res = await spawnCli({
     cmd: "codex",
     args,
