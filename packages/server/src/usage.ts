@@ -15,11 +15,17 @@ export function recordUsage(
     getDb()
       .prepare(
         `INSERT INTO provider_runs
-           (pr_id, kind, provider, model, head_sha, input_tokens, cache_write_tokens,
-            cache_read_tokens, output_tokens, cost_usd, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (pr_id, repo, pr_number, kind, provider, model, head_sha, input_tokens,
+            cache_write_tokens, cache_read_tokens, output_tokens, cost_usd, created_at)
+         VALUES (?,
+                 (SELECT repos.owner || '/' || repos.name
+                  FROM prs JOIN repos ON repos.id = prs.repo_id WHERE prs.id = ?),
+                 (SELECT number FROM prs WHERE id = ?),
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        prId,
+        prId,
         prId,
         kind,
         provider,

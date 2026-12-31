@@ -219,10 +219,14 @@ export function migrateDatabase(db: Database.Database): void {
       UNIQUE(pr_id, provider, session_id)
     );
 
-    -- Tokens each provider run consumed, for measuring what reviews cost.
+    -- Tokens each provider run consumed, for measuring what reviews cost. No
+    -- foreign key: this history must outlive the PR row, which is deleted once
+    -- the PR closes. repo and pr_number say which PR it was after that.
     CREATE TABLE IF NOT EXISTS provider_runs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      pr_id INTEGER NOT NULL REFERENCES prs(id) ON DELETE CASCADE,
+      pr_id INTEGER NOT NULL,
+      repo TEXT,
+      pr_number INTEGER,
       kind TEXT NOT NULL,
       provider TEXT NOT NULL,
       model TEXT,
@@ -235,7 +239,6 @@ export function migrateDatabase(db: Database.Database): void {
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_provider_runs_pr ON provider_runs(pr_id);
     CREATE INDEX IF NOT EXISTS idx_threads_pr ON threads(pr_id);
     CREATE INDEX IF NOT EXISTS idx_comments_thread ON comments(thread_id);
     CREATE INDEX IF NOT EXISTS idx_thread_actions_thread ON thread_actions(thread_id);
@@ -244,6 +247,41 @@ export function migrateDatabase(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_prs_repo ON prs(repo_id);
     CREATE INDEX IF NOT EXISTS idx_ai_sessions_pr ON ai_sessions(pr_id);
   `);
+
+    // The first version of provider_runs was deleted along with its PR. SQLite
+    // cannot drop a foreign key in place, so copy the rows into a new table.
+    if ((db.pragma("foreign_key_list(provider_runs)") as unknown[]).length > 0) {
+      db.exec(`
+      CREATE TABLE provider_runs_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pr_id INTEGER NOT NULL,
+        repo TEXT,
+        pr_number INTEGER,
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        head_sha TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cost_usd REAL,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO provider_runs_new
+        (id, pr_id, repo, pr_number, kind, provider, model, head_sha, input_tokens,
+         cache_write_tokens, cache_read_tokens, output_tokens, cost_usd, created_at)
+      SELECT run.id, run.pr_id, repos.owner || '/' || repos.name, prs.number, run.kind,
+             run.provider, run.model, run.head_sha, run.input_tokens, run.cache_write_tokens,
+             run.cache_read_tokens, run.output_tokens, run.cost_usd, run.created_at
+      FROM provider_runs run
+      LEFT JOIN prs ON prs.id = run.pr_id
+      LEFT JOIN repos ON repos.id = prs.repo_id;
+      DROP TABLE provider_runs;
+      ALTER TABLE provider_runs_new RENAME TO provider_runs;
+      `);
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_provider_runs_pr ON provider_runs(pr_id)");
 
     // Older releases allowed separate MCP/UI processes to start overlapping
     // reviews for the same PR. Retire every older duplicate before installing

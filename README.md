@@ -157,7 +157,8 @@ Open `http://127.0.0.1:47823` (or `:47824` in dev).
    leave it on the inherited default for the repository/global selection.
 
 When a PR is merged or closed on GitHub, all local review data for it is
-deleted on the next server launch.
+deleted on the next server launch. Only the token counts of each model run stay,
+in the `provider_runs` table, so usage can be compared over time.
 
 ## Read-only guarantee
 

@@ -230,6 +230,8 @@ describe("startReview", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({
       pr_id: mocks.pr.id,
+      repo: "owner/repo",
+      pr_number: 42,
       kind: "review",
       provider: "test",
       model: "m",

@@ -275,4 +275,60 @@ describe("PR schema migration", () => {
     insert.run();
     expect(() => insert.run()).toThrow(/UNIQUE constraint failed/);
   });
+
+  it("keeps provider usage from the first table version after its PR is deleted", () => {
+    db = new Database(":memory:");
+    db.pragma("foreign_keys = ON");
+    migrateDatabase(db);
+    db.exec(`
+      DROP TABLE provider_runs;
+      CREATE TABLE provider_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pr_id INTEGER NOT NULL REFERENCES prs(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        head_sha TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cost_usd REAL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_provider_runs_pr ON provider_runs(pr_id);
+      INSERT INTO repos (id, owner, name, local_path) VALUES (1, 'o', 'r', '/r');
+      INSERT INTO prs
+        (id, repo_id, number, title, head_sha, base_sha, head_ref, base_ref, state, url, updated_at)
+        VALUES (7, 1, 42, 'PR', 'head', 'base', 'feature', 'main', 'OPEN', 'url', 'now');
+      INSERT INTO provider_runs VALUES
+        (5, 7, 'review', 'codex', 'm', 'head', 1, 2, 3, 4, 0.5, 'then');
+    `);
+
+    migrateDatabase(db);
+    migrateDatabase(db);
+    db.exec("DELETE FROM prs WHERE id = 7");
+
+    expect(db.prepare("SELECT * FROM provider_runs").all()).toEqual([
+      {
+        id: 5,
+        pr_id: 7,
+        repo: "o/r",
+        pr_number: 42,
+        kind: "review",
+        provider: "codex",
+        model: "m",
+        head_sha: "head",
+        input_tokens: 1,
+        cache_write_tokens: 2,
+        cache_read_tokens: 3,
+        output_tokens: 4,
+        cost_usd: 0.5,
+        created_at: "then",
+      },
+    ]);
+    expect(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_provider_runs_pr'").get(),
+    ).toBeDefined();
+  });
 });
