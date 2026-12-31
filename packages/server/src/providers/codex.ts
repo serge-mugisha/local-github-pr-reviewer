@@ -3,7 +3,8 @@ import type {
   ReviewResult,
   ReplyResult,
   RevalidateResult,
-  ProviderProgress,
+  ProviderRunProgress,
+  ProviderUsage,
 } from "./types.js";
 import { buildReviewPrompt, buildReplyPrompt, buildRevalidatePrompt } from "./prompt.js";
 import { parseReviewOutput, parseRevalidateOutput } from "./parser.js";
@@ -19,9 +20,17 @@ import { readdir, rm } from "node:fs/promises";
  * diff and is the conservative default for a reviewer (overridable in config).
  */
 
+// Set here so that a review does not follow the effort of the personal Codex config.
+const DEFAULT_EFFORT = "medium";
+
+// Codex features a review never uses. Their tool definitions are sent with every
+// model call and were about a quarter of what a run started with.
+const UNUSED_FEATURES = ["apps", "plugins", "image_generation", "browser_use", "computer_use"];
+
 interface CodexRun {
   text: string;
   sessionIds: string[];
+  usage: ProviderUsage | null;
 }
 
 // `codex exec --json` emits one JSON event per line. We only need the session
@@ -30,6 +39,12 @@ interface CodexEvent {
   type?: string;
   thread_id?: string;
   item?: { type?: string; text?: string };
+  usage?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    output_tokens?: number;
+  };
 }
 
 function isAuthError(text: string): boolean {
@@ -44,6 +59,7 @@ const AUTH_HELP =
 function parseCodexEvents(stdout: string): CodexRun {
   let text = "";
   const sessionIds: string[] = [];
+  let usage: ProviderUsage | null = null;
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -58,14 +74,25 @@ function parseCodexEvents(stdout: string): CodexRun {
     if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item.text != null) {
       text = ev.item.text;
     }
+    if (ev.type === "turn.completed" && ev.usage) {
+      const cached = ev.usage.cached_input_tokens ?? 0;
+      const written = ev.usage.cache_write_input_tokens ?? 0;
+      usage = {
+        // Codex counts cached tokens as part of input_tokens.
+        inputTokens: Math.max(0, (ev.usage.input_tokens ?? 0) - cached - written),
+        cacheWriteTokens: written,
+        cacheReadTokens: cached,
+        outputTokens: ev.usage.output_tokens ?? 0,
+      };
+    }
   }
-  return { text, sessionIds };
+  return { text, sessionIds, usage };
 }
 
 async function runCodex(
   prompt: string,
   cwd: string,
-  onProgress?: ProviderProgress,
+  onProgress?: ProviderRunProgress,
   signal?: AbortSignal,
 ): Promise<CodexRun> {
   onProgress?.({ type: "log", data: `[codex] running in ${cwd}\n` });
@@ -78,12 +105,17 @@ async function runCodex(
     "--json",
     "-c",
     "features.remote_models=false",
+    ...UNUSED_FEATURES.flatMap((feature) => ["-c", `features.${feature}=false`]),
+    "--no-subagents",
+    "--web-search",
+    "disabled",
     "--skip-git-repo-check",
     "-C",
     cwd,
   ];
   args.push("-s", cfg?.sandbox ?? "read-only");
   if (cfg?.model) args.push("-m", cfg.model);
+  args.push("--effort", cfg?.effort ?? DEFAULT_EFFORT);
   const res = await spawnCli({
     cmd: "codex",
     args,
@@ -98,6 +130,12 @@ async function runCodex(
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);
   }
   const run = parseCodexEvents(res.stdout);
+  if (run.usage) {
+    onProgress?.({
+      type: "usage",
+      usage: { ...run.usage, ...(cfg?.model ? { model: cfg.model } : {}) },
+    });
+  }
   if (!run.text.trim()) {
     const failure = formatCliFailure("codex", res, "produced no assistant output");
     throw new Error(isAuthError(res.combinedOutput) ? `${failure}\n\n${AUTH_HELP}` : failure);
@@ -145,8 +183,8 @@ export const codexProvider: Provider = {
   async review(ctx, onProgress, signal) {
     const prompt = buildReviewPrompt(ctx);
     const { text, sessionIds } = await runCodex(prompt, ctx.cwd, onProgress, signal);
-    const { summary, comments } = parseReviewOutput(text, sessionIds);
-    return { summary, comments, rawOutput: text, sessionIds } satisfies ReviewResult;
+    const parsed = parseReviewOutput(text, sessionIds);
+    return { ...parsed, rawOutput: text, sessionIds } satisfies ReviewResult;
   },
 
   async reply(ctx, onProgress, signal) {

@@ -204,6 +204,45 @@ describe("startReview", () => {
     ).toEqual({ status: "done", summary: "Validated second response" });
   });
 
+  it("records the usage of every attempt without forwarding it as progress", async () => {
+    const onProgress = vi.fn();
+    const usage = {
+      model: "m",
+      inputTokens: 1,
+      cacheWriteTokens: 2,
+      cacheReadTokens: 3,
+      outputTokens: 4,
+      costUsd: 0.5,
+    };
+    mocks.review
+      .mockImplementationOnce(async (_ctx, progress) => {
+        progress({ type: "usage", usage });
+        throw new ReviewOutputParseError("invalid", "not json");
+      })
+      .mockImplementationOnce(async (_ctx, progress) => {
+        progress({ type: "usage", usage });
+        return { summary: "Fine", comments: [], rawOutput: "" };
+      });
+
+    await startReview({ repo, pr: mocks.pr, providerId: "test", onProgress }).completion;
+
+    const rows = mocks.db.prepare("SELECT * FROM provider_runs").all();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      pr_id: mocks.pr.id,
+      kind: "review",
+      provider: "test",
+      model: "m",
+      head_sha: "head",
+      input_tokens: 1,
+      cache_write_tokens: 2,
+      cache_read_tokens: 3,
+      output_tokens: 4,
+      cost_usd: 0.5,
+    });
+    expect(onProgress.mock.calls.some(([event]) => event.type === "usage")).toBe(false);
+  });
+
   it("fails the review explicitly when both provider responses are invalid", async () => {
     mocks.review
       .mockRejectedValueOnce(new ReviewOutputParseError("first invalid response", "bad one"))
@@ -429,6 +468,103 @@ describe("startReview", () => {
 
     expect(mocks.db.prepare("SELECT stale FROM threads WHERE id = ?").get(threadId)).toEqual({
       stale: 0,
+    });
+  });
+
+  describe("re-checking open threads from an older head", () => {
+    const thread = (id: number) => mocks.db.prepare("SELECT * FROM threads WHERE id = ?").get(id);
+    const lastComment = (id: number) =>
+      mocks.db
+        .prepare("SELECT body, kind, head_sha FROM comments WHERE thread_id = ? ORDER BY id DESC")
+        .get(id);
+    function createOldThread(): number {
+      const id = createThread();
+      mocks.db.prepare("UPDATE threads SET last_seen_sha = 'old' WHERE id = ?").run(id);
+      mocks.db
+        .prepare(
+          `INSERT INTO comments (thread_id, author, body, head_sha, kind, created_at)
+           VALUES (?, 'ai', 'Old finding', 'old', 'normal', ?)`,
+        )
+        .run(id, new Date().toISOString());
+      return id;
+    }
+
+    it("publishes each verdict and marks only unjudged threads stale", async () => {
+      const [fixed, unfixed, unjudged] = [createOldThread(), createOldThread(), createOldThread()];
+      const current = createThread();
+      mocks.review.mockResolvedValue({
+        summary: "Checked",
+        comments: [],
+        threadChecks: [
+          { id: fixed, resolved: true, explanation: "Fixed now" },
+          { id: unfixed, resolved: false, explanation: "Still missing" },
+          { id: current, resolved: true, explanation: "Never asked" },
+          { id: 999, resolved: true, explanation: "Unknown" },
+        ],
+        rawOutput: "",
+      });
+
+      const result = await startReview({ repo, pr: mocks.pr, providerId: "test" }).completion;
+
+      expect(result).toMatchObject({ addedThreads: 0, staleMarked: 1 });
+      const ctx = mocks.review.mock.calls[0]![0];
+      expect(ctx.threadsToRecheck).toHaveLength(3);
+      expect(ctx.threadsToRecheck[0]).toEqual({
+        id: fixed,
+        path: "src/index.ts",
+        line: 7,
+        history: [{ author: "ai", body: "Old finding" }],
+      });
+      expect(ctx.existingOpenThreads).toHaveLength(1);
+      expect(thread(fixed)).toMatchObject({ status: "resolved", stale: 0, last_seen_sha: "head" });
+      expect(lastComment(fixed)).toEqual({
+        body: "Fixed now",
+        kind: "revalidate-resolved",
+        head_sha: "head",
+      });
+      expect(thread(unfixed)).toMatchObject({ status: "open", stale: 0, last_seen_sha: "head" });
+      expect(lastComment(unfixed)).toMatchObject({ kind: "revalidate-unresolved" });
+      expect(thread(unjudged)).toMatchObject({ status: "open", stale: 1, last_seen_sha: "old" });
+      expect(thread(current)).toMatchObject({ status: "open", stale: 0 });
+    });
+
+    it("does not overwrite a thread that was closed while the review ran", async () => {
+      const id = createOldThread();
+      mocks.review.mockImplementation(async () => {
+        mocks.db.prepare("UPDATE threads SET status = 'dismissed' WHERE id = ?").run(id);
+        return {
+          summary: "Checked",
+          comments: [],
+          threadChecks: [{ id, resolved: false, explanation: "Still missing" }],
+          rawOutput: "",
+        };
+      });
+
+      await startReview({ repo, pr: mocks.pr, providerId: "test" }).completion;
+
+      expect(thread(id)).toMatchObject({ status: "dismissed", last_seen_sha: "old" });
+      expect(lastComment(id)).toMatchObject({ body: "Old finding" });
+    });
+
+    it("does not overwrite threads a newer head re-checked while the review ran", async () => {
+      const [judged, unjudged, current] = [createOldThread(), createOldThread(), createThread()];
+      mocks.review.mockImplementation(async () => {
+        mocks.db.prepare("UPDATE threads SET last_seen_sha = 'newer'").run();
+        return {
+          summary: "Checked",
+          comments: [],
+          threadChecks: [{ id: judged, resolved: true, explanation: "Fixed" }],
+          rawOutput: "",
+        };
+      });
+
+      const result = await startReview({ repo, pr: mocks.pr, providerId: "test" }).completion;
+
+      expect(result.staleMarked).toBe(0);
+      for (const id of [judged, unjudged, current]) {
+        expect(thread(id)).toMatchObject({ status: "open", stale: 0, last_seen_sha: "newer" });
+      }
+      expect(lastComment(judged)).toMatchObject({ body: "Old finding" });
     });
   });
 

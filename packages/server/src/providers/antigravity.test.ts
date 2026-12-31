@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewContext } from "./types.js";
 
@@ -17,7 +18,7 @@ vi.mock("../config.js", () => ({
   loadConfig: mocks.loadConfig,
 }));
 
-import { antigravityProvider, parsePrintTimeoutMs } from "./antigravity.js";
+import { antigravityProvider, MAX_PROMPT_BYTES, parsePrintTimeoutMs } from "./antigravity.js";
 import { CliTimeoutError } from "./spawn.js";
 
 function reviewContext(): ReviewContext {
@@ -57,6 +58,46 @@ describe("antigravityProvider", () => {
     });
   });
 
+  const section = (path: string, size: number) =>
+    `diff --git a/${path} b/${path}\n+${"x".repeat(size)}\n`;
+
+  it("moves what agy would cut from a long prompt to a file it can read", async () => {
+    const big = section("src/big.ts", 170_000);
+    let rest = "";
+    let file = "";
+    mocks.spawnCli.mockImplementation(async ({ args }: { args: string[] }) => {
+      const prompt = args.at(-1)!;
+      expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+      expect(prompt).toContain("diff --git a/src/a.ts");
+      expect(prompt).toContain("- src/big.ts");
+      expect(prompt).toContain('"summary"');
+      file = /The rest is in (.+)/.exec(prompt)![1]!;
+      rest = readFileSync(file, "utf8");
+      return {
+        exitCode: 0,
+        stdout: '```json\n{"summary":"Fine","comments":[]}\n```',
+        stderr: "",
+        combinedOutput: "",
+      };
+    });
+    const ctx = reviewContext();
+    ctx.diff = section("src/a.ts", 20_000) + big;
+
+    await antigravityProvider.review(ctx, () => {}, new AbortController().signal);
+
+    expect(rest).toBe(big);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("refuses a prompt that stays too long instead of letting agy cut it", async () => {
+    const ctx = reviewContext();
+    ctx.prBody = "x".repeat(MAX_PROMPT_BYTES);
+    await expect(
+      antigravityProvider.review(ctx, () => {}, new AbortController().signal),
+    ).rejects.toThrow("too long for agy");
+    expect(mocks.spawnCli).not.toHaveBeenCalled();
+  });
+
   it("checks availability with the agy binary", async () => {
     mocks.commandExists.mockResolvedValue(true);
 
@@ -85,6 +126,8 @@ describe("antigravityProvider", () => {
       "--dangerously-skip-permissions",
       "--print-timeout",
       "15m",
+      "--output-format",
+      "json",
       "--print",
       expect.stringContaining("Test PR"),
     ]);
@@ -122,12 +165,58 @@ describe("antigravityProvider", () => {
       "--dangerously-skip-permissions",
       "--print-timeout",
       "45s",
+      "--output-format",
+      "json",
       "--sandbox",
       "--model",
       "Gemini 3.1 Pro (High)",
       "--print",
       expect.stringContaining("Why?"),
     ]);
+  });
+
+  const envelope = (fields: object) => ({
+    exitCode: 0,
+    stderr: "",
+    combinedOutput: "",
+    stdout: JSON.stringify({ status: "SUCCESS", response: "", ...fields }),
+  });
+
+  it("reads the review out of agy's JSON and reports its token usage", async () => {
+    mocks.spawnCli.mockResolvedValue(
+      envelope({
+        response: '```json\n{"summary":"ok","comments":[]}\n```',
+        usage: { input_tokens: 40, cache_read_tokens: 60, output_tokens: 7, thinking_tokens: 5 },
+      }),
+    );
+    const onProgress = vi.fn();
+
+    const result = await antigravityProvider.review(reviewContext(), onProgress);
+
+    expect(result.summary).toBe("ok");
+    expect(result.rawOutput).not.toContain("SUCCESS");
+    expect(onProgress).toHaveBeenCalledWith({
+      type: "usage",
+      usage: { inputTokens: 40, cacheWriteTokens: 0, cacheReadTokens: 60, outputTokens: 7 },
+    });
+  });
+
+  it("does not accept the partial answer of a run that did not finish", async () => {
+    mocks.spawnCli.mockResolvedValue(
+      envelope({ status: "INTERRUPTED", response: '{"summary":"ok","comments":[]}' }),
+    );
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy ended as INTERRUPTED",
+    );
+  });
+
+  it("fails clearly when the finished run has an empty answer", async () => {
+    mocks.spawnCli.mockResolvedValue(envelope({}));
+
+    await expect(antigravityProvider.review(reviewContext())).rejects.toThrow(
+      "agy produced no assistant output",
+    );
   });
 
   it("retains the original auth error before suggesting a fix", async () => {

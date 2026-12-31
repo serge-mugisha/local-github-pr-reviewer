@@ -1,4 +1,4 @@
-import type { ReviewContext, ReplyContext, RevalidateContext } from "./types.js";
+import type { ReviewContext, ReplyContext, RevalidateContext, ThreadToRecheck } from "./types.js";
 import type { ReviewInstructionConfig } from "./types.js";
 import { CATEGORIES, getCategory, getStrictness } from "../reviewCatalog.js";
 
@@ -7,6 +7,11 @@ You are a local pull-request reviewer. The current working directory is a detach
 worktree checked out at the PR head SHA. Filesystem reads and grep commands should
 be treated as PR-head state. USE YOUR TOOLS: read changed files in full, grep for
 callers, look at tests, run quick commands. Investigate before commenting.
+`.trim();
+
+const READ_ONLY = `
+This is a read-only task. Do not modify, commit or push code, do not post or
+deploy anything, and do not change any database or external service.
 `.trim();
 
 const BASE_SUPPRESSIONS = [
@@ -92,6 +97,7 @@ export function buildReviewInstructions(cfg: ReviewInstructionConfig): string {
   const strictness = getStrictness(cfg.strictness);
   const parts = [
     PREAMBLE,
+    READ_ONLY,
     "",
     `CRITICAL: ${strictness.framing}`,
     "",
@@ -137,7 +143,55 @@ Both top-level keys are required, and "summary" must be a non-empty paragraph
 even when "comments" is empty.
 `.trim();
 
+const THREAD_DECISION_RULES = [
+  "- If the concern is fully addressed, set resolved=true.",
+  "- If partially addressed or unaddressed, set resolved=false and explain exactly what is still missing.",
+  "- If the original concern no longer applies (e.g., the code was removed), set resolved=true and say so.",
+];
+
+function threadLabel(path: string | null, line: number | null): string {
+  return path ? `${path}${line != null ? `:${line}` : ""}` : "(PR-level)";
+}
+
+function recheckSection(threads: ThreadToRecheck[]): string[] {
+  if (threads.length === 0) return [];
+  return [
+    "",
+    "# Open threads to re-check",
+    "These findings were raised on an earlier commit of this PR. Besides reviewing the diff,",
+    "decide for each one whether the current code addresses it. Look at the actual code; do not",
+    "just trust the conversation, and look for problems the fix itself introduced. Line numbers",
+    "may have moved.",
+    ...THREAD_DECISION_RULES,
+    "Do not repeat a thread's finding in comments. A new problem caused by a fix is a new comment.",
+    ...threads.flatMap((t) => [
+      "",
+      `## Thread ${t.id}: ${threadLabel(t.path, t.line)}`,
+      ...t.history.map((m) => `**${m.author}:** ${m.body}`),
+    ]),
+  ];
+}
+
+function recheckOutput(threads: ThreadToRecheck[]): string[] {
+  if (threads.length === 0) return [];
+  return [
+    "",
+    "This review also re-checks earlier threads, so that same JSON object needs a third required",
+    'top-level key, "threadChecks", with exactly one entry for each of these thread ids:',
+    `${threads.map((t) => t.id).join(", ")}. The complete object, with these exact key names:`,
+    "{",
+    '  "summary": "one short paragraph, required even when there are no new findings",',
+    '  "comments": [],',
+    '  "threadChecks": [',
+    `    { "id": ${threads[0]!.id}, "resolved": false, "explanation": "what the current code does, and what is still missing" }`,
+    "  ]",
+    "}",
+    '"comments" holds new findings only, in the format above. Do not rename any key.',
+  ];
+}
+
 export function buildReviewPrompt(ctx: ReviewContext): string {
+  const recheck = ctx.threadsToRecheck ?? [];
   const threads = ctx.existingOpenThreads.length
     ? ctx.existingOpenThreads
         .map(
@@ -158,6 +212,7 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
     "",
     `# Existing open threads — do NOT duplicate these`,
     threads,
+    ...recheckSection(recheck),
     ...(ctx.retryFeedback
       ? [
           "",
@@ -168,11 +223,22 @@ export function buildReviewPrompt(ctx: ReviewContext): string {
       : []),
     "",
     `# Diff`,
+    ...(ctx.omittedFiles?.length
+      ? [`Generated files also changed, not shown here: ${ctx.omittedFiles.join(", ")}`]
+      : []),
+    ...(ctx.diffRest
+      ? [
+          `This diff is too long to show in full. The rest is in ${ctx.diffRest.file}`,
+          "Read that whole file, in parts if needed, and review it like the diff below. It covers:",
+          ...ctx.diffRest.paths.map((path) => `- ${path}`),
+        ]
+      : []),
     "```diff",
     ctx.diff,
     "```",
     "",
     OUTPUT_INSTRUCTIONS,
+    ...recheckOutput(recheck),
   ].join("\n");
 }
 
@@ -186,6 +252,7 @@ export function buildReplyPrompt(ctx: ReplyContext): string {
     "You are continuing a code-review conversation on a pull request.",
     "The current working directory is a detached worktree checked out at the PR head SHA.",
     "Filesystem reads and grep commands should be treated as PR-head state. Investigate before answering.",
+    READ_ONLY,
     "Reply in markdown. Be concise. No JSON wrapping required.",
     "",
     `# Repository`,
@@ -231,6 +298,7 @@ export function buildRevalidatePrompt(ctx: RevalidateContext): string {
     "",
     "Determine whether the concern raised in this thread has been addressed in the current code.",
     "Use your tools to look at the actual file(s) and surrounding code. Don't just trust the conversation.",
+    READ_ONLY,
     "",
     `# Repository`,
     `${ctx.repoSlug} @ ${ctx.headSha} (base ${ctx.baseSha})`,
@@ -246,9 +314,7 @@ export function buildRevalidatePrompt(ctx: RevalidateContext): string {
     history,
     "",
     "Now: investigate the current code and decide.",
-    "- If the concern is fully addressed, set resolved=true.",
-    "- If partially addressed or unaddressed, set resolved=false and explain exactly what is still missing.",
-    "- If the original concern no longer applies (e.g., the code was removed), set resolved=true and say so.",
+    ...THREAD_DECISION_RULES,
     "",
     REVALIDATE_OUTPUT,
   ].join("\n");

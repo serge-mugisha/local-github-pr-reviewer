@@ -15,12 +15,15 @@ import type {
   ReviewResult,
   ReplyContext,
   RevalidateContext,
+  ThreadCheck,
 } from "./providers/types.js";
 import { getSkills } from "./skills.js";
 import { getPrReviewConfig, getGlobalReviewConfig } from "./reviewConfig.js";
 import * as gh from "./github.js";
+import { omitGeneratedFiles } from "./reviewDiff.js";
 import { hydratePR } from "./prs.js";
 import { recordSessions } from "./sessions.js";
+import { withUsageRecording } from "./usage.js";
 import { preparePrHeadWorktree, type PrWorktree } from "./prWorktree.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -97,6 +100,33 @@ export function reconcileInterruptedReviews(db: Database.Database = getDb()): nu
 function fingerprint(path: string | null, line: number | null, body: string): string {
   const head = body.replace(/\s+/g, " ").trim().slice(0, 200);
   return `${path ?? ""}|${line ?? ""}|${head}`;
+}
+
+/** Publish a review's verdict on an earlier thread. Skipped when the thread was
+ *  closed or re-checked on any head while the review ran: that is newer. */
+function applyThreadCheck(
+  db: Database.Database,
+  check: ThreadCheck,
+  headSha: string,
+  lastSeenSha: string,
+): void {
+  const updated = db
+    .prepare(
+      `UPDATE threads SET stale = 0, last_seen_sha = ?, status = ?
+       WHERE id = ? AND status = 'open' AND last_seen_sha = ?`,
+    )
+    .run(headSha, check.resolved ? "resolved" : "open", check.id, lastSeenSha);
+  if (updated.changes === 0) return;
+  db.prepare(
+    `INSERT INTO comments (thread_id, author, body, head_sha, kind, created_at)
+     VALUES (?, 'ai', ?, ?, ?, ?)`,
+  ).run(
+    check.id,
+    check.explanation,
+    headSha,
+    check.resolved ? "revalidate-resolved" : "revalidate-unresolved",
+    now(),
+  );
 }
 
 export interface RunReviewArgs {
@@ -384,7 +414,9 @@ async function completeReview(
     const reviewPr = args.snapshot?.pr ?? refreshed;
     db.prepare("UPDATE reviews SET head_sha = ? WHERE id = ?").run(reviewPr.head_sha, reviewId);
     args.onPhase?.("fetching_diff");
-    const diff = await gh.getPRDiff(repo.owner, repo.name, pr.number, executionController.signal);
+    const { diff, omittedFiles } = omitGeneratedFiles(
+      await gh.getPRDiff(repo.owner, repo.name, pr.number, executionController.signal),
+    );
     assertLease();
     if (args.snapshot) {
       const confirmed = await hydratePR(repo, pr.number, executionController.signal);
@@ -407,6 +439,20 @@ async function completeReview(
       )
       .all(refreshed.id) as (ThreadRow & { first_body: string | null })[];
 
+    // Threads last checked on an older head are judged in this same run, so a
+    // new head costs one provider run instead of one more per open thread.
+    const recheckRows = existingOpen.filter((t) => t.last_seen_sha !== reviewPr.head_sha);
+    const recheckIds = new Set(recheckRows.map((t) => t.id));
+    const threadHistory = db.prepare(
+      "SELECT author, body FROM comments WHERE thread_id = ? ORDER BY id ASC",
+    );
+    const threadsToRecheck = recheckRows.map((t) => ({
+      id: t.id,
+      path: t.file_path,
+      line: t.line,
+      history: threadHistory.all(t.id) as { author: "ai" | "user"; body: string }[],
+    }));
+
     args.onPhase?.("preparing_worktree");
     const wt = await preparePrHeadWorktree({
       repo,
@@ -425,6 +471,7 @@ async function completeReview(
         headSha: reviewPr.head_sha,
         baseSha: reviewPr.base_sha,
         diff,
+        omittedFiles,
         skills,
         config: args.snapshot?.config ?? {
           categories: prConfig!.categories,
@@ -436,24 +483,38 @@ async function completeReview(
           pathExclude: prConfig!.pathExclude,
         },
         existingOpenThreads:
-          args.snapshot?.openThreads.map((thread) => ({
-            path: thread.path,
-            line: thread.line,
-            summary: thread.summary,
-          })) ??
-          existingOpen.map((t) => ({
-            path: t.file_path,
-            line: t.line,
-            summary: (t.first_body ?? "").slice(0, 200),
-          })),
+          args.snapshot?.openThreads
+            .filter((thread) => !recheckIds.has(thread.id))
+            .map((thread) => ({
+              path: thread.path,
+              line: thread.line,
+              summary: thread.summary,
+            })) ??
+          existingOpen
+            .filter((t) => !recheckIds.has(t.id))
+            .map((t) => ({
+              path: t.file_path,
+              line: t.line,
+              summary: (t.first_body ?? "").slice(0, 200),
+            })),
+        threadsToRecheck,
       };
 
       args.onPhase?.("running_provider");
       let result: ReviewResult | undefined;
       let attemptContext = ctx;
+      const runProgress = withUsageRecording(
+        {
+          prId: reviewPr.id,
+          kind: "review",
+          provider: providerId,
+          headSha: reviewPr.head_sha,
+        },
+        onProgress,
+      );
       for (let attempt = 1; attempt <= MAX_PROVIDER_OUTPUT_ATTEMPTS; attempt++) {
         try {
-          result = await provider.review(attemptContext, onProgress, executionController.signal);
+          result = await provider.review(attemptContext, runProgress, executionController.signal);
           break;
         } catch (error) {
           if (!(error instanceof ReviewOutputParseError)) throw error;
@@ -474,9 +535,17 @@ async function completeReview(
       assertLease();
       recordSessions(reviewPr.id, providerId, result.sessionIds, wt.cwd);
 
-      // Dedupe + insert
+      const threadChecks = new Map(
+        (result.threadChecks ?? [])
+          .filter((check) => recheckIds.has(check.id))
+          .map((check) => [check.id, check]),
+      );
+
+      // Dedupe + insert. A finding on a thread this run resolved is new.
       const existingFps = new Set(
-        existingOpen.map((t) => fingerprint(t.file_path, t.line, t.first_body ?? "")),
+        existingOpen
+          .filter((t) => !threadChecks.get(t.id)?.resolved)
+          .map((t) => fingerprint(t.file_path, t.line, t.first_body ?? "")),
       );
       let added = 0;
       let staleMarked = 0;
@@ -497,10 +566,15 @@ async function completeReview(
         // transaction so a failed, cancelled, or fenced review changes no
         // user-visible thread state.
         const markStale = db.prepare(
-          "UPDATE threads SET stale = 1 WHERE id = ? AND last_seen_sha != ?",
+          "UPDATE threads SET stale = 1 WHERE id = ? AND last_seen_sha = ?",
         );
-        for (const thread of existingOpen) {
-          staleMarked += markStale.run(thread.id, reviewPr.head_sha).changes;
+        for (const thread of recheckRows) {
+          const check = threadChecks.get(thread.id);
+          if (check) {
+            applyThreadCheck(db, check, reviewPr.head_sha, thread.last_seen_sha);
+            continue;
+          }
+          staleMarked += markStale.run(thread.id, thread.last_seen_sha).changes;
         }
         for (const c of result.comments) {
           const fp = fingerprint(c.path, c.line, c.body);
@@ -526,7 +600,11 @@ async function completeReview(
         const published = reviewFinish.run(
           "done",
           result.summary,
-          JSON.stringify({ summary: result.summary, comments: result.comments }),
+          JSON.stringify({
+            summary: result.summary,
+            comments: result.comments,
+            ...(threadChecks.size ? { threadChecks: [...threadChecks.values()] } : {}),
+          }),
           now(),
           null,
           added,
@@ -843,7 +921,14 @@ async function prepareReply(
       skills: getSkills(repo.id),
     };
 
-    const result = await provider.reply(ctx, onProgress, signal);
+    const result = await provider.reply(
+      ctx,
+      withUsageRecording(
+        { prId: refreshed.id, kind: "reply", provider: providerId, headSha: refreshed.head_sha },
+        onProgress,
+      ),
+      signal,
+    );
     recordSessions(refreshed.id, providerId, result.sessionIds, wt.cwd);
     return {
       publish: () => {
@@ -910,7 +995,19 @@ async function prepareRevalidate(
       skills: getSkills(repo.id),
     };
 
-    const result = await provider.revalidate(ctx, onProgress, signal);
+    const result = await provider.revalidate(
+      ctx,
+      withUsageRecording(
+        {
+          prId: refreshed.id,
+          kind: "revalidate",
+          provider: providerId,
+          headSha: refreshed.head_sha,
+        },
+        onProgress,
+      ),
+      signal,
+    );
     recordSessions(refreshed.id, providerId, result.sessionIds, wt.cwd);
     return {
       publish: () => {

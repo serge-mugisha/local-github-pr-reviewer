@@ -6,9 +6,24 @@ export interface ReviewComment {
   body: string;
 }
 
+/** The verdict of a review on an earlier thread it was asked to re-check. */
+export interface ThreadCheck {
+  id: number;
+  resolved: boolean;
+  explanation: string;
+}
+
+export interface ThreadToRecheck {
+  id: number;
+  path: string | null;
+  line: number | null;
+  history: { author: "ai" | "user"; body: string }[];
+}
+
 export interface ReviewResult {
   summary: string;
   comments: ReviewComment[];
+  threadChecks?: ThreadCheck[];
   rawOutput: string;
   /** Chat session id(s) the CLI persisted for this run, if any. Tracked so
    *  they can be deleted when the PR is purged. */
@@ -34,9 +49,13 @@ export interface ReviewContext {
   headSha: string;
   baseSha: string;
   diff: string; // unified diff (may be chunked by caller)
+  omittedFiles?: string[]; // changed generated files left out of the diff
+  diffRest?: { file: string; paths: string[] }; // diff too long for the prompt, saved to a file
   skills: string; // per-repo notes/rules markdown
   config: ReviewInstructionConfig; // resolved review configuration
   existingOpenThreads: { path: string | null; line: number | null; summary: string }[];
+  /** Open threads last checked on an older head; this review judges them too. */
+  threadsToRecheck?: ThreadToRecheck[];
   retryFeedback?: string; // parser feedback supplied only after an invalid provider response
 }
 
@@ -81,23 +100,44 @@ export interface ProviderProgress {
   (event: { type: "log" | "stdout" | "stderr"; data: string }): void;
 }
 
+/** Tokens one provider run consumed. `inputTokens` excludes cached tokens. */
+export interface ProviderUsage {
+  model?: string;
+  inputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  /** API-price equivalent, when the CLI reports one. */
+  costUsd?: number;
+}
+
+/** What a provider reports while it runs. Usage is an event rather than part of
+ *  the result so runs whose output is rejected are counted too. */
+export interface ProviderRunProgress {
+  (
+    event:
+      | { type: "log" | "stdout" | "stderr"; data: string }
+      | { type: "usage"; usage: ProviderUsage },
+  ): void;
+}
+
 export interface Provider {
   id: "claude" | "antigravity" | "codex" | string;
   displayName: string;
   isAvailable(): Promise<boolean>;
   review(
     ctx: ReviewContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<ReviewResult>;
   reply(
     ctx: ReplyContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<ReplyResult>;
   revalidate(
     ctx: RevalidateContext,
-    onProgress?: ProviderProgress,
+    onProgress?: ProviderRunProgress,
     signal?: AbortSignal,
   ): Promise<RevalidateResult>;
   /** Delete the on-disk chat sessions this provider persisted for the given
