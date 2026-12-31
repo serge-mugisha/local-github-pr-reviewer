@@ -30,6 +30,7 @@ this workflow.
 5. On completion, evaluate every open non-stale thread before changing anything:
    - Patch valid findings and leave their threads open. The next review re-checks every open thread.
    - Reply with a concise rationale and resolve when dismissing an incorrect or out-of-scope finding.
+     Later reviews see that reply, so give the actual reason: it keeps the point from coming back.
 6. Every reply or revalidation also returns a durable operation. Use `wait_operation` the same way.
 7. When all findings are handled, push the fixes together, once, and run one new review for that head.
    It reviews the PR and re-checks the open threads in a single run: resolved ones are closed, the
@@ -113,6 +114,7 @@ intentionally repeat an otherwise identical message.
 - Do not enter an endless review-fix loop; escalate findings that materially expand scope.
 - If two reviews in a row find a new problem in the same function or rule, stop patching it case by
   case: change the approach, or ask the user. After four reviews of one PR, ask before a fifth.
+  An operation's `warning` field says when you are there. Follow it, and pass it on to the user.
 - GitHub mutations such as pushing, resolving local threads, merging, or deploying still require
   the user's authorization.
 

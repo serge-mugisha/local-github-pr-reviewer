@@ -15,6 +15,7 @@ import type {
   ReviewResult,
   ReplyContext,
   RevalidateContext,
+  SettledThread,
   ThreadCheck,
 } from "./providers/types.js";
 import { getSkills } from "./skills.js";
@@ -100,6 +101,47 @@ export function reconcileInterruptedReviews(db: Database.Database = getDb()): nu
 function fingerprint(path: string | null, line: number | null, body: string): string {
   const head = body.replace(/\s+/g, " ").trim().slice(0, 200);
   return `${path ?? ""}|${line ?? ""}|${head}`;
+}
+
+const MAX_SETTLED_THREADS = 40;
+
+function shorten(text: string, maxLength: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > maxLength ? `${flat.slice(0, maxLength)}…` : flat;
+}
+
+/** Closed threads with an answer from the author, most recently answered first. */
+function loadSettledThreads(db: Database.Database, prId: number): SettledThread[] {
+  const rows = db
+    .prepare(
+      `SELECT t.file_path, t.line,
+              (SELECT body FROM comments WHERE thread_id = t.id ORDER BY id LIMIT 1) AS finding,
+              answer.body AS answer,
+              (SELECT body FROM comments
+               WHERE thread_id = t.id AND author = 'ai' AND id > answer.id
+               ORDER BY id DESC LIMIT 1) AS reply
+       FROM threads t
+       JOIN comments answer ON answer.id = (
+         SELECT MAX(id) FROM comments WHERE thread_id = t.id AND author = 'user'
+       )
+       WHERE t.pr_id = ? AND t.status != 'open'
+       ORDER BY answer.id DESC
+       LIMIT ?`,
+    )
+    .all(prId, MAX_SETTLED_THREADS) as {
+    file_path: string | null;
+    line: number | null;
+    finding: string;
+    answer: string;
+    reply: string | null;
+  }[];
+  return rows.map((row) => ({
+    path: row.file_path,
+    line: row.line,
+    finding: shorten(row.finding, 250),
+    authorAnswer: shorten(row.answer, 300),
+    reviewerReply: row.reply === null ? null : shorten(row.reply, 200),
+  }));
 }
 
 /** Publish a review's verdict on an earlier thread. Skipped when the thread was
@@ -498,6 +540,7 @@ async function completeReview(
               summary: (t.first_body ?? "").slice(0, 200),
             })),
         threadsToRecheck,
+        settledThreads: loadSettledThreads(db, refreshed.id),
       };
 
       args.onPhase?.("running_provider");

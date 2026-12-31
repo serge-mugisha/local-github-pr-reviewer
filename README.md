@@ -214,6 +214,10 @@ No extended MCP timeout is required. `trigger_review`, `reply_to_thread`, and
 `terminal` is false. `verify_review_gate` refreshes GitHub and confirms the completed review still
 matches the current PR head.
 
+Each review also gets the threads the author answered and closed, so a settled point is not raised
+again without a reason. After four reviews of one PR, an operation carries a `warning` that tells the
+agent to ask the user before starting another. It never blocks a review.
+
 Terminal failures release their semantic idempotency key. After correcting the reported cause,
 repeat the original tool call once to create a fresh operation. Use `forceNew` only to intentionally
 start another pass for a genuinely unchanged snapshot, such as re-running a clean review at the

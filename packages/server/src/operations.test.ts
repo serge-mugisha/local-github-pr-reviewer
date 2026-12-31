@@ -126,6 +126,36 @@ describe("durable operation snapshots", () => {
     expect(operationSnapshot(row).review?.gate).toBe("stale");
   });
 
+  it("warns to ask the user once a PR has had four reviews", () => {
+    const earlier = mocks.db.prepare(
+      `INSERT INTO reviews (pr_id, head_sha, provider, status, started_at, finished_at)
+       VALUES (5, 'head', 'test', ?, '2026-01-01', '2026-01-01')`,
+    );
+    const warning = () =>
+      operationSnapshot(
+        mocks.db.prepare("SELECT * FROM work_items WHERE id = 'operation-1'").get() as WorkItemRow,
+      ).warning;
+    for (let i = 0; i < 3; i++) earlier.run("done");
+    earlier.run("error");
+
+    insertWork("running");
+    expect(warning()).toBeUndefined();
+    earlier.run("done");
+    expect(warning()).toContain("review 5 of this PR");
+
+    mocks.db.prepare("DELETE FROM work_items").run();
+    const { lastInsertRowid } = mocks.db
+      .prepare(
+        `INSERT INTO reviews (pr_id, head_sha, provider, status, started_at, finished_at)
+         VALUES (5, 'head', 'test', 'done', '9999-01-01', '9999-01-01')`,
+      )
+      .run();
+    insertWork("done", Number(lastInsertRowid));
+    expect(warning()).toBeUndefined();
+    mocks.db.prepare("UPDATE prs SET head_sha = 'new-head' WHERE id = 5").run();
+    expect(warning()).toContain("Ask the user before you start another one");
+  });
+
   it("recovers a pre-0.6 review relation from the terminal payload", () => {
     mocks.db
       .prepare(

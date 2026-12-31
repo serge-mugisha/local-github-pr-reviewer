@@ -79,6 +79,7 @@ const OPERATION_OUTPUT_SCHEMA = {
     target: { type: "object" },
     headSha: { type: ["string", "null"] },
     statusMessage: { type: "string" },
+    warning: { type: "string" },
     error: { type: "string" },
     result: {},
     review: {
@@ -340,7 +341,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "trigger_review",
         description:
-          "Snapshots and queues one exact-head local AI review, which also re-checks the open threads from earlier heads. Ordinary clients receive a durable operation immediately; call wait_operation with its operationId. Task-capable clients receive an MCP Task.",
+          "Snapshots and queues one exact-head local AI review, which also re-checks the open threads from earlier heads. Ordinary clients receive a durable operation immediately; call wait_operation with its operationId. Task-capable clients receive an MCP Task. After four reviews of one PR, ask the user before a fifth; the result then carries a warning.",
         execution: { taskSupport: "optional" },
         outputSchema: OPERATION_OUTPUT_SCHEMA,
         inputSchema: {

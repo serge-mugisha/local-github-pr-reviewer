@@ -473,6 +473,51 @@ describe("startReview", () => {
     });
   });
 
+  it("tells the review which points the author already answered", async () => {
+    const comment = (id: number, author: "ai" | "user", body: string) =>
+      mocks.db
+        .prepare(
+          `INSERT INTO comments (thread_id, author, body, head_sha, kind, created_at)
+           VALUES (?, ?, ?, 'head', 'normal', 'now')`,
+        )
+        .run(id, author, body);
+    const close = (id: number) =>
+      mocks.db.prepare("UPDATE threads SET status = 'resolved' WHERE id = ?").run(id);
+    const [agreed, unanswered, fixed, open] = [
+      createThread(),
+      createThread(),
+      createThread(),
+      createThread(),
+    ];
+    comment(agreed, "ai", `Button is hidden\n${"x".repeat(400)}`);
+    comment(agreed, "user", "On purpose");
+    comment(agreed, "ai", "Agreed");
+    comment(unanswered, "ai", "Wrong claim");
+    comment(unanswered, "user", "Not true");
+    comment(fixed, "ai", "Real bug");
+    comment(open, "ai", "Still open");
+    comment(open, "user", "Working on it");
+    [agreed, unanswered, fixed].forEach(close);
+
+    await startReview({ repo, pr: mocks.pr, providerId: "test" }).completion;
+
+    const { settledThreads } = mocks.review.mock.calls[0]![0];
+    expect(settledThreads).toEqual([
+      expect.objectContaining({
+        finding: "Wrong claim",
+        authorAnswer: "Not true",
+        reviewerReply: null,
+      }),
+      {
+        path: "src/index.ts",
+        line: 7,
+        finding: expect.stringMatching(/^Button is hidden x+…$/),
+        authorAnswer: "On purpose",
+        reviewerReply: "Agreed",
+      },
+    ]);
+  });
+
   describe("re-checking open threads from an older head", () => {
     const thread = (id: number) => mocks.db.prepare("SELECT * FROM threads WHERE id = ?").get(id);
     const lastComment = (id: number) =>
