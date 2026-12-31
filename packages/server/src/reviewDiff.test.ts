@@ -17,6 +17,17 @@ describe("omitGeneratedFiles", () => {
     expect(omitGeneratedFiles(diff)).toEqual({ diff, omittedFiles: [] });
   });
 
+  it("keeps a source file renamed to a generated name", () => {
+    const rename = (from: string, to: string) =>
+      `diff --git a/${from} b/${to}\nsimilarity index 60%\nrename from ${from}\nrename to ${to}\n` +
+      `--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-x\n+y\n`;
+    const kept = file("src/a.ts") + rename("web/app.js", "web/app.min.js");
+    expect(omitGeneratedFiles(kept + rename("old/uv.lock", "new/uv.lock"))).toEqual({
+      diff: kept,
+      omittedFiles: ["new/uv.lock"],
+    });
+  });
+
   it("keeps the diff whole when only generated files changed", () => {
     const diff = file("uv.lock");
     expect(omitGeneratedFiles(diff)).toEqual({ diff, omittedFiles: [] });

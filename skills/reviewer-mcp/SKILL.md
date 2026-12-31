@@ -38,6 +38,8 @@ this workflow.
    the head has not changed.
 8. Call `verify_review_gate` with the final review `operationId`. Accept the gate only when it reports
    `status: completed`, `review.gate: clean`, and the reviewed and current head SHAs match.
+   The gate does not count stale threads. Call `get_review_threads` too: an open stale thread was
+   not re-checked by that review, so run `revalidate_thread` on it before you accept the gate.
 
 Reviewer validates provider output and retries malformed output once. A completed zero-finding
 review is validated; do not inspect raw provider logs or the database to second-guess it.

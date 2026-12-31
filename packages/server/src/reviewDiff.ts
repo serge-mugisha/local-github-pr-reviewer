@@ -14,6 +14,12 @@ function sectionPath(section: string): string | undefined {
   return /^diff --git a\/.+ b\/(.+)$/.exec(section.split("\n", 1)[0]!)?.[1];
 }
 
+// A file renamed to a generated name still holds the source that was removed.
+function isGenerated(section: string, path: string): boolean {
+  const oldPath = /^rename from (.+)$/m.exec(section)?.[1] ?? path;
+  return GENERATED_FILE.test(path) && GENERATED_FILE.test(oldPath);
+}
+
 /** Keep whole files, in order, while they fit in `maxBytes`. The others come back as `rest`. */
 export function splitDiff(
   diff: string,
@@ -47,7 +53,7 @@ export function omitGeneratedFiles(diff: string): { diff: string; omittedFiles: 
   const omittedFiles: string[] = [];
   const kept = sections.filter((section) => {
     const path = sectionPath(section);
-    if (!path || !GENERATED_FILE.test(path)) return true;
+    if (!path || !isGenerated(section, path)) return true;
     omittedFiles.push(path);
     return false;
   });

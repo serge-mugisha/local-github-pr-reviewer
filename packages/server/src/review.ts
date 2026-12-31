@@ -103,14 +103,19 @@ function fingerprint(path: string | null, line: number | null, body: string): st
 }
 
 /** Publish a review's verdict on an earlier thread. Skipped when the thread was
- *  closed or re-checked on this head while the review ran: that is newer. */
-function applyThreadCheck(db: Database.Database, check: ThreadCheck, headSha: string): void {
+ *  closed or re-checked on any head while the review ran: that is newer. */
+function applyThreadCheck(
+  db: Database.Database,
+  check: ThreadCheck,
+  headSha: string,
+  lastSeenSha: string,
+): void {
   const updated = db
     .prepare(
       `UPDATE threads SET stale = 0, last_seen_sha = ?, status = ?
-       WHERE id = ? AND status = 'open' AND last_seen_sha != ?`,
+       WHERE id = ? AND status = 'open' AND last_seen_sha = ?`,
     )
-    .run(headSha, check.resolved ? "resolved" : "open", check.id, headSha);
+    .run(headSha, check.resolved ? "resolved" : "open", check.id, lastSeenSha);
   if (updated.changes === 0) return;
   db.prepare(
     `INSERT INTO comments (thread_id, author, body, head_sha, kind, created_at)
@@ -561,15 +566,15 @@ async function completeReview(
         // transaction so a failed, cancelled, or fenced review changes no
         // user-visible thread state.
         const markStale = db.prepare(
-          "UPDATE threads SET stale = 1 WHERE id = ? AND last_seen_sha != ?",
+          "UPDATE threads SET stale = 1 WHERE id = ? AND last_seen_sha = ?",
         );
-        for (const thread of existingOpen) {
+        for (const thread of recheckRows) {
           const check = threadChecks.get(thread.id);
           if (check) {
-            applyThreadCheck(db, check, reviewPr.head_sha);
+            applyThreadCheck(db, check, reviewPr.head_sha, thread.last_seen_sha);
             continue;
           }
-          staleMarked += markStale.run(thread.id, reviewPr.head_sha).changes;
+          staleMarked += markStale.run(thread.id, thread.last_seen_sha).changes;
         }
         for (const c of result.comments) {
           const fp = fingerprint(c.path, c.line, c.body);

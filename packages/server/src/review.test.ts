@@ -545,6 +545,27 @@ describe("startReview", () => {
       expect(thread(id)).toMatchObject({ status: "dismissed", last_seen_sha: "old" });
       expect(lastComment(id)).toMatchObject({ body: "Old finding" });
     });
+
+    it("does not overwrite threads a newer head re-checked while the review ran", async () => {
+      const [judged, unjudged, current] = [createOldThread(), createOldThread(), createThread()];
+      mocks.review.mockImplementation(async () => {
+        mocks.db.prepare("UPDATE threads SET last_seen_sha = 'newer'").run();
+        return {
+          summary: "Checked",
+          comments: [],
+          threadChecks: [{ id: judged, resolved: true, explanation: "Fixed" }],
+          rawOutput: "",
+        };
+      });
+
+      const result = await startReview({ repo, pr: mocks.pr, providerId: "test" }).completion;
+
+      expect(result.staleMarked).toBe(0);
+      for (const id of [judged, unjudged, current]) {
+        expect(thread(id)).toMatchObject({ status: "open", stale: 0, last_seen_sha: "newer" });
+      }
+      expect(lastComment(judged)).toMatchObject({ body: "Old finding" });
+    });
   });
 
   it("waits on persisted completion without depending on the owner promise", async () => {
